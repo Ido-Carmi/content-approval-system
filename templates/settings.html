@@ -102,6 +102,16 @@
                             <input type="checkbox" name="skip_jewish_holidays" class="form-check-input" id="skipHolidays" {{' checked' if config.skip_jewish_holidays}}>
                             <label class="form-check-label" for="skipHolidays">דלג על חגים יהודיים</label>
                         </div>
+                        <div class="mt-3">
+                            <label class="form-label fw-bold">פוסטים עם תמונה (לוגו + מספר + תקציר)</label>
+                            {% set ipm = config.image_posts_mode or 'alternate' %}
+                            <select name="image_posts_mode" class="form-select">
+                                <option value="alternate" {{'selected' if ipm == 'alternate'}}>לסירוגין — כל פוסט שני תמונה (B/C/D מתחלפים)</option>
+                                <option value="all" {{'selected' if ipm == 'all'}}>כל הפוסטים תמונה</option>
+                                <option value="off" {{'selected' if ipm == 'off'}}>כבוי — רק טקסט</option>
+                            </select>
+                            <small class="text-muted">נקבע ברגע האישור לפי מספר הפוסט. ההשוואה בין הפורמטים מופיעה בדף הסטטיסטיקות.</small>
+                        </div>
                     </div>
                 </div>
             </div>

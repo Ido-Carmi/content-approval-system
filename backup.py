@@ -2,6 +2,8 @@
 
   python backup.py local    nightly: consistent DB snapshot + config/credentials → backups/ (14 days kept)
   python backup.py offsite  weekly: email a gzipped DB snapshot + config (secrets redacted) via Resend
+  python backup.py restore-test  monthly: restore the newest local snapshot to a temp file and check it;
+                                 emails only on failure
 
 Restore: gunzip the DB, stop the service, replace content_system.db, start it.
 The offsite config has every key/token blanked — re-enter those in Settings after a restore.
@@ -62,6 +64,86 @@ def local():
     print(f'[backup] local snapshot {ts} written, {removed} old file(s) removed')
 
 
+def send_email(subject: str, html: str, attachments=None) -> bool:
+    """Send an alert/backup email via Resend to notification_emails. False if not configured/failed."""
+    with open(CONFIG_PATH, encoding='utf-8') as f:
+        cfg = json.load(f)
+    key, to = cfg.get('resend_api_key'), cfg.get('notification_emails')
+    if not key or not to:
+        print('[email] skipped: no resend_api_key / notification_emails')
+        return False
+    payload = {'from': cfg.get('resend_from_email'), 'to': to, 'subject': subject,
+               'html': f'<div dir="rtl">{html}</div>'}
+    if attachments:
+        payload['attachments'] = attachments
+    r = requests.post('https://api.resend.com/emails', headers={'Authorization': f'Bearer {key}'},
+                      json=payload, timeout=60)
+    print(f'[email] "{subject}" → HTTP {r.status_code}')
+    return r.ok
+
+
+def _count(path: str, table: str) -> int:
+    con = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+    try:
+        return con.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+    finally:
+        con.close()
+
+
+def restore_test() -> int:
+    """Prove the newest local snapshot restores: copy it out, integrity_check, compare row counts."""
+    import tempfile
+    lines, ok = [], True
+    snaps = sorted((f for f in os.listdir(BACKUP_DIR) if f.startswith('content_system_') and f.endswith('.db')),
+                   key=lambda f: os.path.getmtime(os.path.join(BACKUP_DIR, f))) if os.path.isdir(BACKUP_DIR) else []
+    if not snaps:
+        ok, lines = False, ['no local snapshots found in backups/']
+    else:
+        newest = os.path.join(BACKUP_DIR, snaps[-1])
+        age_h = (datetime.datetime.now().timestamp() - os.path.getmtime(newest)) / 3600
+        lines.append(f'newest snapshot: {snaps[-1]} ({os.path.getsize(newest) // 1024} KB, {age_h:.0f}h old, {len(snaps)} kept)')
+        if age_h > 48:
+            ok = False
+            lines.append(f'FAIL: newest snapshot is {age_h:.0f}h old — the nightly backup may be broken')
+        tmpdir = tempfile.mkdtemp(prefix='restore-test-')
+        restored = os.path.join(tmpdir, 'restored.db')
+        try:
+            shutil.copyfile(newest, restored)
+            con = sqlite3.connect(restored)
+            try:
+                res = con.execute('PRAGMA integrity_check').fetchone()[0]
+            finally:
+                con.close()
+            lines.append(f'integrity_check: {res}')
+            if res != 'ok':
+                ok = False
+                lines.append('FAIL: restored copy is corrupt')
+            for table in ('entries', 'post_history', 'ai_examples'):
+                try:
+                    n_r, n_l = _count(restored, table), _count(DB_PATH, table)
+                except sqlite3.Error as e:
+                    ok = False
+                    lines.append(f'FAIL: {table}: {e}')
+                    continue
+                lines.append(f'{table}: restored={n_r} live={n_l}')
+                if table == 'post_history' and n_l and n_r < n_l * 0.8:
+                    ok = False
+                    lines.append(f'FAIL: {table} has far fewer rows in the backup than live')
+        except Exception as e:
+            ok = False
+            lines.append(f'FAIL: {e}')
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    print('[restore-test] ' + ('OK' if ok else 'FAILED'))
+    for line in lines:
+        print('  ' + line)
+    if not ok:
+        send_email('⚠️ בדיקת שחזור גיבוי נכשלה — confessions.party',
+                   '<p>בדיקת השחזור החודשית של הגיבוי נכשלה:</p><pre dir="ltr">'
+                   + '\n'.join(lines).replace('&', '&amp;').replace('<', '&lt;') + '</pre>')
+    return 0 if ok else 1
+
+
 def offsite():
     with open(CONFIG_PATH, encoding='utf-8') as f:
         cfg = json.load(f)
@@ -101,6 +183,8 @@ if __name__ == '__main__':
         local()
     elif mode == 'offsite':
         sys.exit(offsite())
+    elif mode == 'restore-test':
+        sys.exit(restore_test())
     else:
         print(__doc__)
         sys.exit(2)

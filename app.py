@@ -212,7 +212,45 @@ def review_page():
     if 'pending_notification_last_sent' in config:
         update_config(pending_notification_last_sent=None)
 
+    if any(e.get('summary') is None for e in entries):
+        from post_summary import trigger_async
+        trigger_async(extensions.db, config)
+
     return render_template('review.html', entries=entries, config=config)
+
+
+@app.route('/summary/<int:entry_id>', methods=['POST'])
+def save_summary(entry_id):
+    """Save the image-card teaser from the review or scheduled page. On a scheduled
+    image post this changes its hash, so the reconciler re-renders and re-posts it."""
+    from reconciler import signal_reconciler
+    data = request.get_json(silent=True) or {}
+    summary = (data.get('summary', request.form.get('summary', '')) or '').strip()[:60]
+    extensions.db.set_summary(entry_id, summary)
+    info = extensions.db.get_entry_card_info(entry_id)
+    if info and info['status'] == 'scheduled':
+        signal_reconciler()
+    return jsonify({'ok': True, 'summary': summary})
+
+
+@app.route('/summary-status')
+def summary_status():
+    """Pending entries' summaries, so the review page can fill in ones generated after load."""
+    return jsonify({str(e['id']): e.get('summary') for e in (extensions.db.get_pending_entries() or [])})
+
+
+@app.route('/fb-card/<int:entry_id>.jpg')
+def fb_card_preview(entry_id):
+    """The image card exactly as it will be (or was) posted. ?style= overrides for previews."""
+    import fb_card
+    info = extensions.db.get_entry_card_info(entry_id)
+    if not info:
+        return 'not found', 404
+    style = request.args.get('style') or info.get('post_format')
+    if style not in fb_card.STYLES:
+        style = 'b'
+    jpg = fb_card.render(style, info.get('post_number') or '?', info.get('summary') or '')
+    return Response(jpg, mimetype='image/jpeg', headers={'Cache-Control': 'no-store'})
 
 @app.route('/approve/<int:entry_id>', methods=['POST'])
 def approve_entry(entry_id):
@@ -222,6 +260,11 @@ def approve_entry(entry_id):
     comment_bitmask = int(request.form.get('comment_bitmask', 0) or json_body.get('comment_bitmask', 0) or 0)
     custom_comment_text = (request.form.get('custom_comment_text', '') or json_body.get('custom_comment_text', '')).strip()
     ig_direct = (request.form.get('instagram_direct', '') or json_body.get('instagram_direct', '')) in ('1', 'true', 'on', True)
+    # summary_set=1 only when the review card actually holds a summary (typed, or filled in
+    # from the AI); otherwise keep whatever the AI stored, which may have landed after page load.
+    summary = None
+    if (request.form.get('summary_set') or json_body.get('summary_set')) in ('1', 1, True):
+        summary = (request.form.get('summary', json_body.get('summary', '')) or '').strip()[:60]
 
     # ── Instagram-direct: skip Facebook entirely, queue straight to Instagram ──
     if ig_direct:
@@ -264,7 +307,9 @@ def approve_entry(entry_id):
         except Exception as e:
             log.error(f"Slot picking error: {e}")
 
-    approved = extensions.db.approve_entry(entry_id, edited_text, 'admin', scheduled_time=slot_iso)
+    approved = extensions.db.approve_entry(entry_id, edited_text, 'admin', scheduled_time=slot_iso,
+                                           summary=summary,
+                                           image_mode=load_config().get('image_posts_mode', 'alternate'))
     if not approved:
         # Already approved/denied (double-submit) — return quietly
         if request.headers.get('HX-Request'):
@@ -388,6 +433,9 @@ def sync_now():
         israel_tz = pytz.timezone('Asia/Jerusalem')
         update_config(last_sync=datetime.now(israel_tz).strftime("%Y-%m-%d %H:%M:%S"))
         log.info("manual sync: %d new entries", added_count)
+        if added_count:
+            from post_summary import trigger_async
+            trigger_async(extensions.db, load_config())
         flash(f'✅ סונכרן! נוספו {added_count} ערכים חדשים', 'success')
     except Exception as e:
         log.exception("manual sync failed")
@@ -406,7 +454,7 @@ def scheduled_page():
 @app.route('/reconciler-status')
 def reconciler_status():
     """Return whether the reconciler has any pending work (entries needing FB sync)."""
-    from reconciler import _times_differ, text_hash, format_post_text
+    from reconciler import _times_differ, entry_hash
     db = extensions.db
 
     if db.get_entries_needing_fb_delete():
@@ -417,7 +465,7 @@ def reconciler_status():
     # get_entries_needing_sync() returns all scheduled+linked entries regardless of
     # drift — the actual drift check is done in Python, same as _step_sync does.
     for entry in db.get_entries_needing_sync():
-        desired_hash = text_hash(format_post_text(entry))
+        desired_hash = entry_hash(entry)
         if (entry['post_number']       != entry.get('fb_post_number')
                 or desired_hash        != entry.get('fb_text_hash')
                 or _times_differ(entry.get('scheduled_time'), entry.get('fb_scheduled_time'))):
@@ -1014,6 +1062,9 @@ def settings_page():
             'facebook_page_name':             request.form.get('facebook_page_name', ''),
             'skip_shabbat':                   request.form.get('skip_shabbat') == 'on',
             'skip_jewish_holidays':           request.form.get('skip_jewish_holidays') == 'on',
+            'image_posts_mode':               request.form.get('image_posts_mode', 'alternate')
+                                              if request.form.get('image_posts_mode') in ('off', 'alternate', 'all')
+                                              else 'alternate',
             'notifications_enabled':          request.form.get('notifications_enabled') == 'on',
             'resend_from_email':              request.form.get('resend_from_email', ''),
             'notification_emails':            [e.strip() for e in request.form.get('notification_emails', '').split(',') if e.strip()],

@@ -88,6 +88,15 @@
                           oninput="autoResize(this)"
                           style="overflow-y: hidden; resize: none;">{{ entry.text }}</textarea>
                 
+                <label class="form-label small text-muted mb-1" for="summary-{{ entry.id }}">
+                    <i class="bi bi-image"></i> תקציר לתמונה (2-4 מילים)
+                </label>
+                <input type="text" id="summary-{{ entry.id }}"
+                       class="form-control form-control-sm mb-2 summary-input"
+                       data-entry-id="{{ entry.id }}" maxlength="60" dir="rtl"
+                       value="{{ entry.summary or '' }}"
+                       placeholder="{{ 'ה-AI כותב תקציר…' if entry.summary is none else 'בלי תקציר' }}">
+
                 <!-- Hidden inputs: comment bitmask (slot1=1,2,4) + instagram-direct flag -->
                 <input type="hidden" id="slot-{{ entry.id }}" value="0">
                 <input type="hidden" id="igdirect-{{ entry.id }}" value="0">
@@ -127,7 +136,7 @@
                     <button type="button"
                             class="btn btn-success flex-fill"
                             hx-post="{{ url_for('approve_entry', entry_id=entry.id) }}"
-                            hx-vals='js:{text: document.getElementById("text-{{ entry.id }}").value, comment_bitmask: ((parseInt(document.getElementById("slot-{{ entry.id }}").value) || 0) | (document.getElementById("custom-{{ entry.id }}").value.trim() ? 16 : 0)), custom_comment_text: document.getElementById("custom-{{ entry.id }}").value.trim(), instagram_direct: document.getElementById("igdirect-{{ entry.id }}").value}'
+                            hx-vals='js:{text: document.getElementById("text-{{ entry.id }}").value, comment_bitmask: ((parseInt(document.getElementById("slot-{{ entry.id }}").value) || 0) | (document.getElementById("custom-{{ entry.id }}").value.trim() ? 16 : 0)), custom_comment_text: document.getElementById("custom-{{ entry.id }}").value.trim(), instagram_direct: document.getElementById("igdirect-{{ entry.id }}").value, summary: document.getElementById("summary-{{ entry.id }}").value.trim(), summary_set: (document.getElementById("summary-{{ entry.id }}").dataset.dirty || document.getElementById("summary-{{ entry.id }}").value.trim()) ? "1" : "0"}'
                             hx-target="#entry-{{ entry.id }}"
                             hx-swap="outerHTML swap:200ms settle:600ms"
                             hx-disabled-elt="closest .entry-card">
@@ -198,6 +207,37 @@ document.addEventListener('DOMContentLoaded', function() {
         btn.classList.toggle('btn-outline-secondary', !show);
         if (show) ta.focus();
     });
+
+    // Summary (image-card teaser): mark edited, save when leaving the field
+    document.addEventListener('input', function(e) {
+        if (e.target.classList.contains('summary-input')) e.target.dataset.dirty = '1';
+    });
+    document.addEventListener('change', function(e) {
+        var el = e.target;
+        if (!el.classList.contains('summary-input')) return;
+        fetch('/summary/' + el.dataset.entryId, {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({summary: el.value.trim()})
+        });
+    });
+    // AI summaries are written in the background — fill empty, untouched fields as they arrive
+    (function pollSummaries(tries) {
+        var waiting = Array.prototype.filter.call(document.querySelectorAll('.summary-input'),
+            function(el) { return !el.value && !el.dataset.dirty && el.placeholder.indexOf('AI') !== -1; });
+        if (!waiting.length || tries > 20) return;
+        setTimeout(function() {
+            fetch('/summary-status').then(function(r) { return r.json(); }).then(function(map) {
+                waiting.forEach(function(el) {
+                    var v = map[el.dataset.entryId];
+                    if (v !== null && v !== undefined && !el.dataset.dirty && !el.value) {
+                        el.value = v;
+                        if (!v) el.placeholder = 'בלי תקציר';
+                    }
+                });
+                pollSummaries(tries + 1);
+            }).catch(function() { pollSummaries(tries + 1); });
+        }, 4000);
+    })(0);
 
     // Instagram-direct toggle — when on, approve sends straight to Instagram (אינסטוש)
     document.addEventListener('click', function(e) {

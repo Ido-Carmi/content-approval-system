@@ -21,6 +21,7 @@ VIRAL_THRESHOLD = 1000
 LENGTH_BUCKETS = [(0, 300), (300, 700), (700, 1200), (1200, 2000), (2000, 10**9)]
 REACH_METRICS = ('post_impressions_unique', 'post_total_media_view_unique')
 WEEKDAYS_HE = ['שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת', 'ראשון']
+FORMAT_LABELS = {'text': 'טקסט', 'b': 'תמונה B — כרטיס ירוק', 'c': 'תמונה C — מספר גדול', 'd': 'תמונה D — כותרת'}
 
 
 def ensure_table(db):
@@ -39,6 +40,14 @@ def ensure_table(db):
             updated_at   TEXT
         )''')
     conn.execute('CREATE INDEX IF NOT EXISTS idx_post_history_published ON post_history(published_at)')
+    # Written by database.mark_published_if_past (same schema) — created here too so stats never fail on it
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS post_formats (
+            fb_post_id  TEXT PRIMARY KEY,
+            post_number INTEGER,
+            post_format TEXT,
+            summary     TEXT
+        )''')
     conn.commit()
     conn.close()
 
@@ -126,8 +135,10 @@ def compute_stats(db, now=None) -> dict:
     ensure_table(db)
     now = now or datetime.now(IL)
     conn = db.get_connection()
-    rows = [dict(r) for r in conn.execute(
-        'SELECT * FROM post_history WHERE post_number IS NOT NULL ORDER BY published_at')]
+    rows = [dict(r) for r in conn.execute('''
+        SELECT h.*, f.post_format FROM post_history h
+        LEFT JOIN post_formats f ON f.fb_post_id = h.fb_post_id
+        WHERE h.post_number IS NOT NULL ORDER BY h.published_at''')]
     conn.close()
     if not rows:
         return {'has_data': False}
@@ -178,6 +189,16 @@ def compute_stats(db, now=None) -> dict:
         a, b = LENGTH_BUCKETS[i]
         return f'{a:,}+ תווים' if b >= 10**9 else f'{a:,}–{b:,} תווים'
 
+    # Image vs text: only compare posts since the first image post, so the text group is
+    # the same months as the image groups rather than two years of history.
+    first_img = min((r['dt'] for r in rows if r.get('post_format') in FORMAT_LABELS and r['post_format'] != 'text'),
+                    default=None)
+    formats = defaultdict(list)
+    if first_img:
+        for r in rows:
+            if r['dt'] >= first_img:
+                formats[r.get('post_format') or 'text'].append(r)
+
     last30 = [r for r in rows if r['dt'] >= now - timedelta(days=30)]
     prev30 = [r for r in rows if now - timedelta(days=60) <= r['dt'] < now - timedelta(days=30)]
     m30, p30 = _median([r['eng'] for r in last30]), _median([r['eng'] for r in prev30])
@@ -198,7 +219,10 @@ def compute_stats(db, now=None) -> dict:
         'hours': effect(hours, lambda h: f'{h:02d}:00'),
         'lengths': effect(lengths, length_label),
         'weekdays': effect(weekdays, lambda d: WEEKDAYS_HE[d]),
-        'top': [{'number': r['post_number'], 'date': r['dt'].strftime('%d/%m %H:%M'),
+        'formats': effect({k: v for k, v in formats.items() if k in FORMAT_LABELS},
+                          lambda k: FORMAT_LABELS[k], min_n=3),
+        'formats_since': first_img.strftime('%d/%m/%Y') if first_img else None,
+        'top': [{'number': r['post_number'], 'format': FORMAT_LABELS.get(r.get('post_format') or 'text', ''), 'date': r['dt'].strftime('%d/%m %H:%M'),
                  'eng': r['eng'], 'reactions': r['reactions'], 'comments': r['comments'],
                  'shares': r['shares'], 'length': r['text_length'], 'snippet': r['snippet'],
                  'url': f"https://www.facebook.com/{r['fb_post_id']}"}

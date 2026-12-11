@@ -65,6 +65,27 @@ def text_hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def entry_hash(entry: dict) -> str:
+    """Hash of everything that's baked into the Facebook post. Text posts hash just the
+    text (unchanged from before image posts existed, so they don't all look drifted);
+    image posts also hash the card style and summary, so editing the summary re-renders."""
+    from fb_card import is_image
+    text = format_post_text(entry)
+    fmt = entry.get('post_format')
+    if is_image(fmt):
+        text += f"\x00card:{fmt}:{entry.get('summary') or ''}"
+    return text_hash(text)
+
+
+def card_for(entry: dict) -> Optional[bytes]:
+    """Rendered card for image posts, None for text posts."""
+    from fb_card import is_image, render
+    fmt = entry.get('post_format')
+    if not is_image(fmt):
+        return None
+    return render(fmt, entry['post_number'], entry.get('summary') or '')
+
+
 # ---------------------------------------------------------------------------
 # Reconciler loop — run in a daemon thread
 # ---------------------------------------------------------------------------
@@ -287,13 +308,23 @@ def _step_schedule(db, fb, entry, taken_slots: set) -> Optional[str]:
         log.error("[reconciler] step2 entry %d has unparseable scheduled_time %r — skipping", eid, slot)
         return None
 
+    try:
+        card = card_for(entry)
+    except Exception as exc:
+        log.error("[reconciler] step2 entry %d card render failed (%s) — posting as text", eid, exc)
+        card = None
+        entry = {**entry, 'post_format': 'text'}
+
     for attempt in range(MAX_FB_RETRIES):
         try:
-            result = fb.schedule_post(text, slot_dt)
+            if card is not None:
+                result = fb.schedule_photo_post(card, text, slot_dt)
+            else:
+                result = fb.schedule_post(text, slot_dt)
             fb_id      = result['id']
             fb_slot    = result.get('scheduled_time', slot)
             post_num   = entry['post_number']
-            t_hash     = text_hash(text)
+            t_hash     = entry_hash(entry)
             db.confirm_scheduled(eid, fb_id, fb_slot, post_num, t_hash)
             log.info("[reconciler] step2 scheduled entry %d → FB id=%s slot=%s",
                      eid, fb_id, fb_slot)
@@ -316,7 +347,7 @@ def _step_sync(db, fb, entry):
     desired_text = format_post_text(entry)
     desired_slot = entry.get('scheduled_time')
     desired_num  = entry['post_number']
-    desired_hash = text_hash(desired_text)
+    desired_hash = entry_hash(entry)
 
     actual_slot  = entry.get('fb_scheduled_time')
     actual_num   = entry.get('fb_post_number')
@@ -332,15 +363,26 @@ def _step_sync(db, fb, entry):
     log.info("[reconciler] step3 entry %d drift: time=%s text=%s num=%s",
              eid, time_drift, text_drift, num_drift)
 
+    try:
+        card = card_for(entry)
+    except Exception as exc:
+        log.error("[reconciler] step3 entry %d card render failed: %s", eid, exc)
+        return
+
     _reconciling_fb_ids.add(fb_id)
     try:
         for attempt in range(MAX_FB_RETRIES):
             try:
-                result = fb.update_scheduled_post(
-                    fb_id,
-                    new_text=desired_text if (text_drift or num_drift) else None,
-                    new_time=_parse_slot(desired_slot) if time_drift else None,
-                )
+                if card is not None:
+                    # Image posts are always recreated whole: pass everything so no GET is needed.
+                    result = fb.update_scheduled_post(
+                        fb_id, new_text=desired_text, new_time=_parse_slot(desired_slot), image=card)
+                else:
+                    result = fb.update_scheduled_post(
+                        fb_id,
+                        new_text=desired_text if (text_drift or num_drift) else None,
+                        new_time=_parse_slot(desired_slot) if time_drift else None,
+                    )
                 new_fb_id   = result['id']
                 new_fb_slot = result.get('scheduled_time', desired_slot)
                 db.confirm_synced(eid, new_fb_id, new_fb_slot, desired_num, desired_hash)

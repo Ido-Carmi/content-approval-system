@@ -44,6 +44,20 @@
                           class="form-control mb-2"
                           readonly
                           style="height: {{ item.height }}px; overflow-y: hidden; resize: none;">{{ item.fb_post.message }}</textarea>
+
+                {% if item.entry and item.entry.post_format in ('b', 'c', 'd') %}
+                <div class="d-flex gap-2 align-items-center mb-2 card-preview-row">
+                    <a href="/fb-card/{{ item.entry.id }}.jpg" target="_blank" title="פוסט תמונה — סגנון {{ item.entry.post_format|upper }}">
+                        <img src="/fb-card/{{ item.entry.id }}.jpg" id="card-img-{{ item.entry.id }}" alt="תמונת הפוסט"
+                             style="width: 72px; aspect-ratio: 4/5; object-fit: cover; border-radius: 6px; border: 1px solid #dee2e6;" loading="lazy">
+                    </a>
+                    <div class="flex-grow-1">
+                        <small class="text-muted"><i class="bi bi-image"></i> פוסט תמונה ({{ item.entry.post_format|upper }}) — תקציר:</small>
+                        <input type="text" class="form-control form-control-sm sched-summary-input" dir="rtl" maxlength="60"
+                               data-entry-id="{{ item.entry.id }}" value="{{ item.entry.summary or '' }}" placeholder="בלי תקציר">
+                    </div>
+                </div>
+                {% endif %}
                 
                 <div class="d-flex gap-2 align-items-start">
                     <!-- Reorder Buttons (Up/Down) -->
@@ -225,3 +239,18 @@ document.querySelectorAll('.custom-remove-btn').forEach(function(btn) {
     }
 </script>
 {% endif %}
+
+<script>
+// Image-post summary on the scheduled page: saving re-renders the card and the reconciler re-posts it.
+document.querySelectorAll('.sched-summary-input').forEach(function(el) {
+    el.addEventListener('change', function() {
+        fetch('/summary/' + el.dataset.entryId, {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({summary: el.value.trim()})
+        }).then(function() {
+            var img = document.getElementById('card-img-' + el.dataset.entryId);
+            if (img) img.src = '/fb-card/' + el.dataset.entryId + '.jpg?t=' + Date.now();
+        });
+    });
+});
+</script>

@@ -373,7 +373,7 @@ def register(app):
                     log.info(f"   Change: field={field}, item={item}, verb={verb}")
 
                     # Detect external deletion of a scheduled post
-                    if field == 'feed' and item in ('status', 'post') and verb in ('remove', 'delete'):
+                    if field == 'feed' and item in ('status', 'post', 'photo') and verb in ('remove', 'delete'):
                         post_id = value.get('post_id') or value.get('story_id')
                         if post_id:
                             log.info(f"   🗑️  Post {post_id} deleted on Facebook — checking if it was scheduled")

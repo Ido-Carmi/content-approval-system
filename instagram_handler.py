@@ -34,9 +34,9 @@ class InstagramHandler:
     ):
         log.info(f"[instagram] Initialising InstagramHandler")
         log.info(f"[instagram]   ig_business_account_id = {ig_business_account_id}")
-        log.info(f"[instagram]   access_token            = {access_token[:15]}...{access_token[-6:]} (len={len(access_token)})")
+        log.info(f"[instagram]   access_token            = {'set' if access_token else 'MISSING'}")
         log.info(f"[instagram]   cloudinary_cloud_name   = {cloudinary_cloud_name}")
-        log.info(f"[instagram]   cloudinary_api_key      = {cloudinary_api_key[:6]}... (len={len(cloudinary_api_key)})")
+        log.info(f"[instagram]   cloudinary_api_key      = {'set' if cloudinary_api_key else 'MISSING'}")
         log.info(f"[instagram]   cloudinary_api_secret   = {'*' * min(len(cloudinary_api_secret), 8)} (len={len(cloudinary_api_secret)})")
 
         self.ig_id        = ig_business_account_id

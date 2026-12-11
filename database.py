@@ -123,6 +123,9 @@ class Database:
             'ALTER TABLE entries ADD COLUMN ref_comment_posted INTEGER DEFAULT 0',
             # One-off comment text for slot 5 (custom per-post comment, not from a rotating group)
             'ALTER TABLE entries ADD COLUMN custom_comment_text TEXT',
+            # Image posts: short AI teaser (editable on review) + 'text' or a fb_card style
+            'ALTER TABLE entries ADD COLUMN summary TEXT',
+            "ALTER TABLE entries ADD COLUMN post_format TEXT DEFAULT 'text'",
         ]:
             try:
                 cursor.execute(col_def)
@@ -142,6 +145,17 @@ class Database:
                 conn.commit()
             except sqlite3.OperationalError:
                 pass  # Column already exists
+
+        # Format of every published post, kept after the entries row is cleaned up,
+        # so the statistics page can compare image posts with text posts.
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS post_formats (
+                fb_post_id  TEXT PRIMARY KEY,
+                post_number INTEGER,
+                post_format TEXT,
+                summary     TEXT
+            )
+        ''')
 
         # Persistent journal for the comment action queue
         cursor.execute('''
@@ -340,7 +354,7 @@ class Database:
         cursor = conn.cursor()
         
         cursor.execute('''
-            SELECT id, timestamp, text
+            SELECT id, timestamp, text, summary
             FROM entries
             WHERE status = 'pending'
             ORDER BY timestamp ASC
@@ -352,13 +366,18 @@ class Database:
         return [dict(row) for row in rows]
     
     def approve_entry(self, entry_id: int, edited_text: str, approved_by: str,
-                      scheduled_time: str = None) -> bool:
+                      scheduled_time: str = None, summary: str = None,
+                      image_mode: str = 'off') -> bool:
         """Mark entry as scheduled, assign post number and optional time slot.
+        The post's format (text / image style) is fixed here from its number — see
+        fb_card.choose_format. summary=None keeps the stored (AI) summary.
         Returns False if entry was already approved/denied (guards against double-submit)."""
+        from fb_card import choose_format
         conn = self.get_connection()
         cursor = conn.cursor()
 
         post_number = self.get_next_post_number()
+        post_format = choose_format(post_number, image_mode)
 
         cursor.execute('''
             UPDATE entries
@@ -367,15 +386,46 @@ class Database:
                 post_number = ?,
                 approved_by = ?,
                 approved_at = ?,
-                scheduled_time = ?
+                scheduled_time = ?,
+                post_format = ?,
+                summary = COALESCE(?, summary)
             WHERE id = ? AND status = 'pending'
         ''', (edited_text, post_number, approved_by, datetime.now().isoformat(),
-              scheduled_time, entry_id))
+              scheduled_time, post_format, summary, entry_id))
 
         affected = cursor.rowcount
         conn.commit()
         conn.close()
         return affected > 0
+
+    def get_entries_missing_summary(self, limit: int = 60) -> List[Dict]:
+        """Pending entries with no summary yet (NULL — an empty string means cleared on purpose)."""
+        conn = self.get_connection()
+        rows = conn.execute('''
+            SELECT id, text FROM entries
+            WHERE status = 'pending' AND summary IS NULL
+            ORDER BY timestamp ASC LIMIT ?
+        ''', (limit,)).fetchall()
+        conn.close()
+        return [dict(r) for r in rows]
+
+    def set_summary(self, entry_id: int, summary: str, only_if_empty: bool = False) -> bool:
+        """Save the teaser. only_if_empty: never overwrite one the admin already typed."""
+        conn = self.get_connection()
+        sql = 'UPDATE entries SET summary = ? WHERE id = ?'
+        if only_if_empty:
+            sql += ' AND summary IS NULL'
+        cur = conn.execute(sql, (summary, entry_id))
+        conn.commit()
+        conn.close()
+        return cur.rowcount > 0
+
+    def get_entry_card_info(self, entry_id: int) -> Optional[Dict]:
+        conn = self.get_connection()
+        row = conn.execute('SELECT id, post_number, summary, post_format, status FROM entries WHERE id = ?',
+                           (entry_id,)).fetchone()
+        conn.close()
+        return dict(row) if row else None
 
     def get_desired_slots(self) -> List[str]:
         """Return all desired scheduled_time values for non-published scheduled entries.
@@ -701,7 +751,7 @@ class Database:
         
         cursor.execute('''
             SELECT id, text, post_number, facebook_post_id, scheduled_time,
-                   should_comment, comment_posted, custom_comment_text
+                   should_comment, comment_posted, custom_comment_text, summary, post_format
             FROM entries
             WHERE status = 'scheduled'
             ORDER BY scheduled_time ASC
@@ -1986,7 +2036,7 @@ class Database:
         conn = self.get_connection()
         cursor = conn.cursor()
         cursor.execute('''
-            SELECT id, text, post_number, scheduled_time
+            SELECT id, text, post_number, scheduled_time, summary, post_format
             FROM entries
             WHERE status = 'scheduled'
               AND facebook_post_id IS NULL
@@ -2004,7 +2054,7 @@ class Database:
         cursor = conn.cursor()
         cursor.execute('''
             SELECT id, text, post_number, scheduled_time, facebook_post_id,
-                   fb_scheduled_time, fb_post_number, fb_text_hash
+                   fb_scheduled_time, fb_post_number, fb_text_hash, summary, post_format
             FROM entries
             WHERE status = 'scheduled'
               AND facebook_post_id IS NOT NULL
@@ -2050,7 +2100,8 @@ class Database:
 
         # Pull all live (scheduled + on-FB) posts and decide in Python.
         cursor.execute('''
-            SELECT id, facebook_post_id, post_number, text, scheduled_time, fb_scheduled_time
+            SELECT id, facebook_post_id, post_number, text, scheduled_time, fb_scheduled_time,
+                   post_format, summary
             FROM entries
             WHERE status = 'scheduled'
               AND facebook_post_id IS NOT NULL
@@ -2077,6 +2128,11 @@ class Database:
                 VALUES (?, ?, ?, ?)
             ''', (row['facebook_post_id'], row['post_number'], row['text'],
                   row['scheduled_time']))
+            cursor.execute('''
+                INSERT OR REPLACE INTO post_formats (fb_post_id, post_number, post_format, summary)
+                VALUES (?, ?, ?, ?)
+            ''', (row['facebook_post_id'], row['post_number'], row['post_format'] or 'text',
+                  row['summary']))
 
         conn.commit()
         conn.close()

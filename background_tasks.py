@@ -57,6 +57,12 @@ def midnight_sync_job():
                         added += 1
 
                 log.info(f"✅ Synced {added} new entries from Google Sheets")
+                if added:
+                    try:
+                        from post_summary import generate_missing
+                        generate_missing(extensions.db, load_config())
+                    except Exception as e:
+                        log.warning(f"summary generation after sync failed: {e}")
 
                 israel_tz = pytz.timezone('Asia/Jerusalem')
                 update_config(last_sync=datetime.now(israel_tz).strftime('%Y-%m-%d %H:%M:%S'))

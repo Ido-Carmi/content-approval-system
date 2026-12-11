@@ -58,8 +58,11 @@
         <div class="card h-100"><div class="card-body">
             <h6>מה עובד — ביחס לחודש של אותו פוסט</h6>
             <p class="text-muted small">1.00 = פוסט רגיל באותו חודש. 1.30 = מעורבות גבוהה ב-30%.</p>
-            {% for title, items in [('אורך הוידוי', perf.lengths), ('שעת פרסום', perf.hours), ('יום בשבוע', perf.weekdays)] %}
+            {% set fmt_title = 'תמונה מול טקסט (מאז ' ~ perf.formats_since ~ ')' if perf.formats_since else '' %}
+            {% for title, items in [(fmt_title, perf.formats), ('אורך הוידוי', perf.lengths), ('שעת פרסום', perf.hours), ('יום בשבוע', perf.weekdays)] %}
+            {% if title and (items or perf.formats_since) %}
             <div class="fw-semibold mt-2">{{ title }}</div>
+            {% if not items %}<p class="text-muted small mb-1">עוד אין מספיק פוסטים מכל סוג (צריך 3 לפחות).</p>{% endif %}
             <table class="table table-sm mb-1">
                 <tbody>
                 {% for x in items %}
@@ -70,6 +73,7 @@
                 {% endfor %}
                 </tbody>
             </table>
+            {% endif %}
             {% endfor %}
         </div></div>
     </div>
@@ -78,12 +82,12 @@
 <h6>🏆 הפוסטים החזקים ב-90 יום האחרונים</h6>
 <div class="table-responsive mb-4">
 <table class="table table-sm table-striped">
-    <thead><tr><th>#</th><th>תאריך</th><th class="text-end">מעורבות</th><th class="text-end">👍</th><th class="text-end">💬</th><th class="text-end">↗️</th><th class="text-end">אורך</th><th>תחילת הוידוי</th></tr></thead>
+    <thead><tr><th>#</th><th>תאריך</th><th class="text-end">מעורבות</th><th class="text-end">👍</th><th class="text-end">💬</th><th class="text-end">↗️</th><th class="text-end">אורך</th><th>פורמט</th><th>תחילת הוידוי</th></tr></thead>
     <tbody>
     {% for p in perf.top %}
     <tr><td><a href="{{ p.url }}" target="_blank" rel="noopener">{{ p.number }}</a></td><td>{{ p.date }}</td>
         <td class="text-end fw-semibold">{{ p.eng }}</td><td class="text-end">{{ p.reactions }}</td><td class="text-end">{{ p.comments }}</td>
-        <td class="text-end">{{ p.shares }}</td><td class="text-end">{{ p.length }}</td><td class="small">{{ p.snippet }}…</td></tr>
+        <td class="text-end">{{ p.shares }}</td><td class="text-end">{{ p.length }}</td><td class="small text-nowrap">{{ p.format }}</td><td class="small">{{ p.snippet }}…</td></tr>
     {% endfor %}
     </tbody>
 </table>

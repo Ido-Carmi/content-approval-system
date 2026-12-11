@@ -79,3 +79,26 @@ def test_destructive_action_needs_typed_confirmation(client):
     assert r.status_code == 302
     import os
     assert os.path.exists('content_system.db')
+
+
+def test_approve_keeps_ai_summary_unless_card_holds_one(client):
+    import extensions
+    _login(client, 'correct horse battery')
+    db = extensions.db
+    h = {'Origin': 'http://localhost', 'X-Real-IP': '1.1.1.1'}
+    for i, (flag, typed) in enumerate((('0', ''), ('1', 'שלי'))):
+        db.add_entry(f'01/01/2026 10:0{i}:00', 'x')
+        eid = db.get_pending_entries()[-1]['id']
+        db.set_summary(eid, 'מה-AI')
+        client.post(f'/approve/{eid}', data={'text': 'x', 'summary': typed, 'summary_set': flag}, headers=h)
+        expected = 'מה-AI' if flag == '0' else 'שלי'
+        assert db.get_entry_card_info(eid)['summary'] == expected
+
+
+def test_card_preview_renders(client):
+    import extensions
+    _login(client, 'correct horse battery')
+    extensions.db.add_entry('01/01/2026 11:00:00', 'x')
+    eid = extensions.db.get_pending_entries()[-1]['id']
+    r = client.get(f'/fb-card/{eid}.jpg?style=c', headers={'X-Real-IP': '1.1.1.1'})
+    assert r.status_code == 200 and r.mimetype == 'image/jpeg'
