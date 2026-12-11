@@ -6,15 +6,17 @@ import hashlib
 import hmac as hmac_module
 import json
 import threading
-import traceback
 import pytz
 from datetime import datetime
 
 from flask import request, jsonify, redirect, url_for, render_template, flash
 
-from config import load_config, save_config, get_auto_comment_texts, comments_filter_ready
+from config import load_config, update_config, get_auto_comment_texts, comments_filter_ready
 import extensions
 from background_tasks import check_comment_notification, send_notification_email
+import logging
+
+log = logging.getLogger(__name__)
 
 
 # ============================================================================
@@ -139,7 +141,7 @@ def _mark_and_delete_comment(comment_id, label):
 
     # FB delete is fire-and-forget — comment is already dismissed; log on failure only
     _enqueue_fb_action('delete', comment_id, prev_status)
-    print(f"[comment] queued delete for {comment_id[:30]}... label={label} → {category}")
+    log.info(f"[comment] queued delete for {comment_id[:30]}... label={label} → {category}")
     return '', 200
 
 
@@ -164,8 +166,8 @@ def _batch_mark_ok(comment_ids):
                 _enqueue_fb_action('unhide', cid, 'hidden')
                 queued += 1
         except Exception as e:
-            print(f"⚠️  _batch_mark_ok error for {cid}: {e}")
-    print(f"[comment] batch mark-ok: {len(comment_ids)} dismissed, {queued} FB unhides queued")
+            log.error(f"⚠️  _batch_mark_ok error for {cid}: {e}")
+    log.info(f"[comment] batch mark-ok: {len(comment_ids)} dismissed, {queued} FB unhides queued")
 
 
 # ============================================================================
@@ -194,7 +196,7 @@ def process_webhook_batch():
         batch = [cd for cd in batch if cd.get('comment_text', '').strip() not in auto_texts]
     skipped = before - len(batch)
     if skipped:
-        print(f"   ⏭️  Skipped {skipped} auto-comment(s)")
+        log.info(f"   ⏭️  Skipped {skipped} auto-comment(s)")
     if not batch:
         return
 
@@ -204,10 +206,10 @@ def process_webhook_batch():
             cd['filter_reason'] = 'clean'
             cd['ai_explanation'] = ''
             extensions.db.add_comment(cd)
-        print(f"📝 Saved {len(batch)} comments without AI filter")
+        log.info(f"📝 Saved {len(batch)} comments without AI filter")
         return
 
-    print(f"\n🤖 Batch processing {len(batch)} webhook comments with AI...")
+    log.info(f"🤖 Batch processing {len(batch)} webhook comments with AI...")
 
     # Enrich each comment with post_number and post_text from DB before saving
     _enrich_webhook_comments(batch)
@@ -238,19 +240,17 @@ def process_webhook_batch():
                 hidden_count += 1
                 # Enqueue to the serial comment worker (retries, journalled, non-blocking)
                 _enqueue_fb_action('hide', cd['comment_id'], 'shown')
-                print(f"   🚫 Queued hide: {cd['comment_id'][:30]}... ({cd['filter_reason']})")
+                log.info(f"   🚫 Queued hide: {cd['comment_id'][:30]}... ({cd['filter_reason']})")
 
-        print(f"✅ Batch complete: {len(batch)} comments, {hidden_count} queued to hide")
+        log.info(f"✅ Batch complete: {len(batch)} comments, {hidden_count} queued to hide")
 
         check_comment_notification()
 
-        config = load_config()
-        config['last_webhook_comment_time'] = datetime.now(pytz.timezone('Asia/Jerusalem')).isoformat()
-        save_config(config)
+        update_config(last_webhook_comment_time=datetime.now(pytz.timezone('Asia/Jerusalem')).isoformat())
 
     except Exception as e:
-        print(f"❌ Batch processing error: {e}")
-        traceback.print_exc()
+        log.error(f"❌ Batch processing error: {e}")
+        log.error("traceback", exc_info=True)
 
 
 def _webhook_batch_checker():
@@ -271,15 +271,15 @@ def _webhook_batch_checker():
                 continue
 
             if queue_size >= batch_size:
-                print(f"⏰ Batch trigger: {queue_size} comments >= {batch_size} threshold")
+                log.info(f"⏰ Batch trigger: {queue_size} comments >= {batch_size} threshold")
                 process_webhook_batch()
             elif queued_since:
                 minutes_waiting = (datetime.now() - queued_since).total_seconds() / 60
                 if minutes_waiting >= batch_timeout:
-                    print(f"⏰ Batch trigger: {minutes_waiting:.0f} min since first comment ({queue_size} in queue)")
+                    log.info(f"⏰ Batch trigger: {minutes_waiting:.0f} min since first comment ({queue_size} in queue)")
                     process_webhook_batch()
         except Exception as e:
-            print(f"❌ Batch checker error: {e}")
+            log.error(f"❌ Batch checker error: {e}")
 
 
 # ============================================================================
@@ -305,8 +305,8 @@ def register(app):
                 days=retention_days
             )
         except Exception as e:
-            print(f"❌ comments_page error: {e}")
-            traceback.print_exc()
+            log.error(f"❌ comments_page error: {e}")
+            log.error("traceback", exc_info=True)
             grouped_comments = {}
 
         try:
@@ -330,9 +330,9 @@ def register(app):
         token = request.args.get('hub.verify_token')
         challenge = request.args.get('hub.challenge')
         if mode == 'subscribe' and token == verify_token and verify_token:
-            print("✅ Webhook verified successfully")
+            log.info("✅ Webhook verified successfully")
             return challenge, 200
-        print("❌ Webhook verification failed (token mismatch)")
+        log.error("❌ Webhook verification failed (token mismatch)")
         return 'Forbidden', 403
 
     @app.route('/webhook', methods=['POST'])
@@ -344,21 +344,21 @@ def register(app):
             if app_secret:
                 signature = request.headers.get('X-Hub-Signature-256', '')
                 if not signature:
-                    print("❌ Webhook POST rejected: missing X-Hub-Signature-256")
+                    log.error("❌ Webhook POST rejected: missing X-Hub-Signature-256")
                     return 'Forbidden', 403
                 raw_body = request.get_data()
                 expected = 'sha256=' + hmac_module.new(
                     app_secret.encode('utf-8'), raw_body, hashlib.sha256
                 ).hexdigest()
                 if not hmac_module.compare_digest(signature, expected):
-                    print("❌ Webhook POST rejected: invalid signature")
+                    log.error("❌ Webhook POST rejected: invalid signature")
                     return 'Forbidden', 403
             else:
-                print("⚠️  Webhook signature not verified (set facebook_app_secret in settings)")
+                log.warning("⚠️  Webhook signature not verified (set facebook_app_secret in settings)")
 
             data = request.get_json()
-            print(f"\n📩 WEBHOOK RECEIVED:")
-            print(f"   Raw data: {json.dumps(data, indent=2, default=str)[:500]}")
+            log.info(f"📩 WEBHOOK RECEIVED:")
+            log.info(f"   Raw data: {json.dumps(data, indent=2, default=str)[:500]}")
 
             if not data or data.get('object') != 'page':
                 return 'OK', 200
@@ -370,26 +370,26 @@ def register(app):
                     item = value.get('item')
                     verb = change.get('value', {}).get('verb')
 
-                    print(f"   Change: field={field}, item={item}, verb={verb}")
+                    log.info(f"   Change: field={field}, item={item}, verb={verb}")
 
                     # Detect external deletion of a scheduled post
                     if field == 'feed' and item in ('status', 'post') and verb in ('remove', 'delete'):
                         post_id = value.get('post_id') or value.get('story_id')
                         if post_id:
-                            print(f"   🗑️  Post {post_id} deleted on Facebook — checking if it was scheduled")
+                            log.info(f"   🗑️  Post {post_id} deleted on Facebook — checking if it was scheduled")
                             try:
                                 from reconciler import signal_reconciler, _reconciling_fb_ids
                                 if post_id in _reconciling_fb_ids:
-                                    print(f"   ℹ️  Post {post_id} is being rescheduled by reconciler — ignoring webhook")
+                                    log.info(f"   ℹ️  Post {post_id} is being rescheduled by reconciler — ignoring webhook")
                                 else:
                                     freed = extensions.db.return_post_to_pending_from_reconciler(post_id)
                                     if freed is not None:
-                                        print(f"   ↩️  Entry returned to pending (freed #{freed}) — signalling reconciler")
+                                        log.info(f"   ↩️  Entry returned to pending (freed #{freed}) — signalling reconciler")
                                         signal_reconciler()
                                     else:
-                                        print(f"   ℹ️  Post {post_id} not found as scheduled entry — ignoring")
+                                        log.info(f"   ℹ️  Post {post_id} not found as scheduled entry — ignoring")
                             except Exception as _e:
-                                print(f"   ❌ Error handling post deletion: {_e}")
+                                log.error(f"   ❌ Error handling post deletion: {_e}")
                         continue
 
                     if field != 'feed' or item != 'comment' or verb != 'add':
@@ -407,8 +407,8 @@ def register(app):
                     if not comment_id or not message:
                         continue
 
-                    print(f"\n📩 New comment on post {post_id} from {sender_name}")
-                    print(f"   Text: {message[:100]}...")
+                    log.info(f"📩 New comment on post {post_id} from {sender_name}")
+                    log.info(f"   Text: {message[:100]}...")
 
                     # Facebook webhook sends created_time as Unix timestamp (int).
                     # Convert to ISO so SQLite date comparisons work correctly.
@@ -440,13 +440,13 @@ def register(app):
                         extensions.webhook_queue.append(comment_data)
                         queue_size = len(extensions.webhook_queue)
 
-                    print(f"   📥 Queued for batch ({queue_size} in queue)")
+                    log.info(f"   📥 Queued for batch ({queue_size} in queue)")
 
             return 'OK', 200
 
         except Exception as e:
-            print(f"❌ Webhook error: {e}")
-            traceback.print_exc()
+            log.error(f"❌ Webhook error: {e}")
+            log.error("traceback", exc_info=True)
             return 'OK', 200
 
     # ---- Comment actions ----
@@ -488,7 +488,7 @@ def register(app):
         extensions.db.dismiss_comment(comment_id)
         if prev_status == 'hidden':
             _enqueue_fb_action('unhide', comment_id, 'hidden')
-            print(f"[comment] queued unhide for {comment_id[:30]}...")
+            log.info(f"[comment] queued unhide for {comment_id[:30]}...")
         return '', 200
 
     @app.route('/comment/<comment_id>/delete', methods=['POST'])
@@ -498,7 +498,7 @@ def register(app):
         prev_status = comment['status'] if comment else 'shown'
         extensions.db.dismiss_comment(comment_id)
         _enqueue_fb_action('delete', comment_id, prev_status)
-        print(f"[comment] queued delete (no training) for {comment_id[:30]}...")
+        log.info(f"[comment] queued delete (no training) for {comment_id[:30]}...")
         return '', 200
 
     @app.route('/comment/<comment_id>/dismiss', methods=['POST'])
@@ -509,7 +509,7 @@ def register(app):
                 return '', 200
             return '<div class="alert alert-danger">❌ תגובה לא נמצאה</div>', 404
         except Exception as e:
-            print(f"Error dismissing comment: {e}")
+            log.error(f"Error dismissing comment: {e}")
             return f'<div class="alert alert-danger">❌ שגיאה: {str(e)}</div>', 500
 
     @app.route('/comment/<comment_id>/show', methods=['POST'])
@@ -521,7 +521,7 @@ def register(app):
         # Optimistic: set shown now; worker reverts to 'hidden' on permanent failure
         extensions.db.update_comment_status(comment_id, 'shown')
         _enqueue_fb_action('unhide', comment_id, 'hidden')
-        print(f"[comment] queued unhide for {comment_id[:30]}...")
+        log.info(f"[comment] queued unhide for {comment_id[:30]}...")
         return _PROCESSING_RESPONSE, 200
 
     @app.route('/comment/<comment_id>/hide', methods=['POST'])
@@ -549,7 +549,7 @@ def register(app):
         # Optimistic: set hidden now; worker reverts on permanent failure
         extensions.db.update_comment_status(comment_id, 'hidden')
         _enqueue_fb_action('hide', comment_id, prev_status)
-        print(f"[comment] queued hide for {comment_id[:30]}... reason={reason}")
+        log.info(f"[comment] queued hide for {comment_id[:30]}... reason={reason}")
         return _PROCESSING_RESPONSE, 200
 
     # ---- Batch operations ----

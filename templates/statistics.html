@@ -3,6 +3,93 @@
 {% block page_title %}<div class="text-center">📊 סטטיסטיקה</div>{% endblock %}
 {% block content %}
 
+<style>
+.perf-bar{height:10px;border-radius:5px;background:var(--bs-primary);min-width:2px}
+.perf-row td{vertical-align:middle}
+.perf-ratio-good{color:var(--bs-success);font-weight:600}
+.perf-ratio-bad{color:var(--bs-danger);font-weight:600}
+</style>
+
+<h4 class="mb-1">📈 ביצועי פוסטים בפייסבוק</h4>
+{% if not perf.has_data %}
+<div class="alert alert-secondary">עדיין אין נתונים — הם נטענים מפייסבוק אוטומטית אחרי הפעלה מחדש ובכל לילה.</div>
+{% else %}
+<p class="text-muted small mb-3">{{ perf.tracked }} פוסטים מאז {{ perf.since }} · מעורבות = לייקים + תגובות (כולל תגובות הדף) + שיתופים · מתעדכן כל לילה</p>
+<div class="row mb-3 g-3">
+    <div class="col-6 col-md-3"><div class="card text-center h-100"><div class="card-body">
+        <h6>מעורבות חציונית לפוסט</h6>
+        <h2 class="text-primary mb-0">{{ perf.median_30 }}</h2>
+        <small class="text-muted">30 יום אחרונים
+        {% if perf.change_30 is not none %}· <span class="{{ 'text-success' if perf.change_30 >= 0 else 'text-danger' }}">{{ '+' if perf.change_30 > 0 }}{{ perf.change_30 }}%</span> מול 30 הקודמים{% endif %}</small>
+    </div></div></div>
+    <div class="col-6 col-md-3"><div class="card text-center h-100"><div class="card-body">
+        <h6>פוסטים ויראליים</h6>
+        <h2 class="text-success mb-0">{{ perf.viral_90 }}</h2>
+        <small class="text-muted">מעל {{ perf.viral_threshold }} ב-90 יום</small>
+    </div></div></div>
+    <div class="col-6 col-md-3"><div class="card text-center h-100"><div class="card-body">
+        <h6>פוסטים שפורסמו</h6>
+        <h2 class="text-info mb-0">{{ perf.posts_30 }}</h2>
+        <small class="text-muted">30 יום אחרונים</small>
+    </div></div></div>
+    <div class="col-6 col-md-3"><div class="card text-center h-100"><div class="card-body">
+        <h6>חשיפה חציונית (Reach)</h6>
+        {% if perf.reach_30 %}<h2 class="text-primary mb-0">{{ perf.reach_30 }}</h2><small class="text-muted">30 יום אחרונים</small>
+        {% else %}<h2 class="text-muted mb-0">—</h2><small class="text-muted">דורש הרשאת read_insights בטוקן</small>{% endif %}
+    </div></div></div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-lg-6">
+        <div class="card h-100"><div class="card-body">
+            <h6>מעורבות חציונית לפי חודש</h6>
+            <table class="table table-sm mb-0">
+                <thead><tr><th>חודש</th><th class="text-end">פוסטים</th><th class="text-end">חציון</th><th style="width:40%"></th><th class="text-end">ויראליים</th></tr></thead>
+                <tbody>
+                {% for m in perf.months %}
+                <tr class="perf-row"><td>{{ m.month }}</td><td class="text-end">{{ m.n }}</td><td class="text-end">{{ m.median }}</td>
+                    <td><div class="perf-bar" style="width:{{ m.pct }}%"></div></td><td class="text-end">{{ m.viral }}</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div></div>
+    </div>
+    <div class="col-lg-6">
+        <div class="card h-100"><div class="card-body">
+            <h6>מה עובד — ביחס לחודש של אותו פוסט</h6>
+            <p class="text-muted small">1.00 = פוסט רגיל באותו חודש. 1.30 = מעורבות גבוהה ב-30%.</p>
+            {% for title, items in [('אורך הוידוי', perf.lengths), ('שעת פרסום', perf.hours), ('יום בשבוע', perf.weekdays)] %}
+            <div class="fw-semibold mt-2">{{ title }}</div>
+            <table class="table table-sm mb-1">
+                <tbody>
+                {% for x in items %}
+                <tr class="perf-row"><td style="width:30%">{{ x.label }}</td>
+                    <td class="text-end {{ 'perf-ratio-good' if x.ratio >= 1.15 else ('perf-ratio-bad' if x.ratio <= 0.85 else '') }}" style="width:15%">{{ '%.2f'|format(x.ratio) }}</td>
+                    <td><div class="perf-bar" style="width:{{ x.pct }}%"></div></td>
+                    <td class="text-end text-muted small" style="width:15%">{{ x.n }} פוסטים</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            {% endfor %}
+        </div></div>
+    </div>
+</div>
+
+<h6>🏆 הפוסטים החזקים ב-90 יום האחרונים</h6>
+<div class="table-responsive mb-4">
+<table class="table table-sm table-striped">
+    <thead><tr><th>#</th><th>תאריך</th><th class="text-end">מעורבות</th><th class="text-end">👍</th><th class="text-end">💬</th><th class="text-end">↗️</th><th class="text-end">אורך</th><th>תחילת הוידוי</th></tr></thead>
+    <tbody>
+    {% for p in perf.top %}
+    <tr><td><a href="{{ p.url }}" target="_blank" rel="noopener">{{ p.number }}</a></td><td>{{ p.date }}</td>
+        <td class="text-end fw-semibold">{{ p.eng }}</td><td class="text-end">{{ p.reactions }}</td><td class="text-end">{{ p.comments }}</td>
+        <td class="text-end">{{ p.shares }}</td><td class="text-end">{{ p.length }}</td><td class="small">{{ p.snippet }}…</td></tr>
+    {% endfor %}
+    </tbody>
+</table>
+</div>
+{% endif %}
+
 <h4 class="mb-3">📄 סטטיסטיקת פוסטים</h4>
 <div class="row mb-4">
     <div class="col-md-3">

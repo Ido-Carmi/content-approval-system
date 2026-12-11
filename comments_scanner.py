@@ -7,7 +7,10 @@ All moderation actions (hide/unhide/delete) are handled exclusively by the webho
 from datetime import datetime, timedelta, timezone
 from typing import List, Dict
 import time
-from config import get_auto_comment_texts
+from config import get_auto_comment_texts, GRAPH_API_BASE
+import logging
+
+log = logging.getLogger(__name__)
 
 class CommentsScanner:
     def __init__(self, db, facebook_handler, ai_filter, retention_days: int = 7, lookback_hours: int = 48):
@@ -22,9 +25,9 @@ class CommentsScanner:
         Fetch recent comments, classify with AI, save to DB for admin review.
         Does NOT hide anything — moderation is handled by the webhook + job queue.
         """
-        print("\n" + "=" * 60)
-        print(f"🔍 Starting comment scan at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print("=" * 60)
+        log.info("" + "=" * 60)
+        log.info(f"🔍 Starting comment scan at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        log.debug("=" * 60)
 
         stats = {
             'posts_checked': 0,
@@ -38,19 +41,19 @@ class CommentsScanner:
             stats['posts_checked'] = len(posts)
 
             if not posts:
-                print("ℹ️  No posts to monitor")
+                log.info("ℹ️  No posts to monitor")
                 return stats
 
-            print(f"📊 Monitoring {len(posts)} posts")
+            log.info(f"📊 Monitoring {len(posts)} posts")
 
             comments = self._fetch_recent_comments(posts)
             stats['comments_found'] = len(comments)
 
             if not comments:
-                print("ℹ️  No new comments found")
+                log.info("ℹ️  No new comments found")
                 return stats
 
-            print(f"📝 Found {len(comments)} new comments")
+            log.info(f"📝 Found {len(comments)} new comments")
 
             # Skip already-known comments and the page's own auto-comments
             new_comments = []
@@ -78,30 +81,29 @@ class CommentsScanner:
             conn.close()
 
             if auto_count:
-                print(f"   [Skip] {auto_count} auto-comment(s) ignored")
+                log.info(f"   [Skip] {auto_count} auto-comment(s) ignored")
             if existing_count:
-                print(f"   [Skip] {existing_count} already in database")
+                log.info(f"   [Skip] {existing_count} already in database")
             if not new_comments:
-                print("ℹ️  No new comments to classify")
+                log.info("ℹ️  No new comments to classify")
                 return stats
 
-            print(f"   [New] {len(new_comments)} new comments — classifying with AI...")
+            log.info(f"   [New] {len(new_comments)} new comments — classifying with AI...")
             filter_results = self._filter_comments_with_ai(new_comments)
             stats['comments_filtered'] = len(filter_results)
 
             self._save_filter_results(filter_results, new_comments)
 
-            print("\n" + "=" * 60)
-            print(f"✅ Scan complete: {stats['posts_checked']} posts, "
+            log.info("" + "=" * 60)
+            log.info(f"✅ Scan complete: {stats['posts_checked']} posts, "
                   f"{stats['comments_found']} comments, "
                   f"{stats['comments_filtered']} classified")
-            print("=" * 60 + "\n")
+            log.debug("=" * 60 + "\n")
 
         except Exception as e:
-            print(f"❌ Error in comment scan: {e}")
+            log.error(f"❌ Error in comment scan: {e}")
             stats['errors'] += 1
-            import traceback
-            traceback.print_exc()
+            log.error("traceback", exc_info=True)
 
         return stats
     
@@ -135,10 +137,10 @@ class CommentsScanner:
                     published_at=post['created_time']
                 )
             
-            print(f"✅ Synced {len(fb_posts)} posts to tracking")
+            log.info(f"✅ Synced {len(fb_posts)} posts to tracking")
             
         except Exception as e:
-            print(f"⚠️  Error syncing posts: {e}")
+            log.error(f"⚠️  Error syncing posts: {e}")
     
     def _extract_post_number(self, message: str) -> int:
         """Try to extract post number like #15262 from message"""
@@ -175,9 +177,9 @@ class CommentsScanner:
             else:
                 time_str = f"{int(seconds_since / 3600)} hours ago"
             
-            print(f"📅 Last fetch: {last_fetch} ({time_str})")
+            log.info(f"📅 Last fetch: {last_fetch} ({time_str})")
         else:
-            print(f"📅 First fetch")
+            log.info(f"📅 First fetch")
         
         # Fetch all comments (no server-side time filter — Facebook ignores it)
         # Client-side 1.5h filter is applied below
@@ -188,9 +190,9 @@ class CommentsScanner:
         # Log newest comment from Facebook API
         if comments:
             newest_time = max([c.get('created_at', '') for c in comments if c.get('created_at')])
-            print(f"   📅 Newest comment from Facebook API: {newest_time}")
+            log.info(f"   📅 Newest comment from Facebook API: {newest_time}")
         else:
-            print(f"   ⚠️  Facebook returned 0 comments")
+            log.warning(f"   ⚠️  Facebook returned 0 comments")
         
         # Client-side time filter. lookback_hours is 48h for normal scans,
         # longer for deep scans. DB deduplicates by comment_id so no risk of
@@ -219,7 +221,7 @@ class CommentsScanner:
         comments = filtered_comments
         time_filtered_out = before_time_filter - len(comments)
         if time_filtered_out > 0:
-            print(f"   [Time Filter] Removed {time_filtered_out} comments older than {self.lookback_hours} hours")
+            log.info(f"   [Time Filter] Removed {time_filtered_out} comments older than {self.lookback_hours} hours")
         
         
         # Clean up dismissed comments older than the retention window
@@ -239,16 +241,16 @@ class CommentsScanner:
             comments = [c for c in comments if c['comment_id'] not in dismissed_ids]
             filtered_out = before_filter - len(comments)
             if filtered_out > 0:
-                print(f"   [Filter] Removed {filtered_out} already-dismissed comments")
+                log.info(f"   [Filter] Removed {filtered_out} already-dismissed comments")
         
-        print(f"📝 Found {len(comments)} new comments (after all filters)")
+        log.info(f"📝 Found {len(comments)} new comments (after all filters)")
         
         # DON'T update last_fetch_time anymore!
         # We rely on the dismissed system to prevent re-showing comments
         # This allows Facebook's delayed comments to appear when they're finally indexed
         
         # Just log for reference
-        print(f"   [Scan completed at {datetime.now().isoformat()}]")
+        log.info(f"   [Scan completed at {datetime.now().isoformat()}]")
         
         # Enrich comments with post metadata
         post_map = {p['post_id']: p for p in posts}
@@ -299,7 +301,7 @@ class CommentsScanner:
         # Last resort: fetch from Facebook
         try:
             import requests
-            url = f"https://graph.facebook.com/v18.0/{post_id}"
+            url = f"{GRAPH_API_BASE}/{post_id}"
             params = {
                 'access_token': self.facebook.access_token,
                 'fields': 'message'
@@ -322,7 +324,7 @@ class CommentsScanner:
                 
                 return message
         except Exception as e:
-            print(f"⚠️  Error fetching post text: {e}")
+            log.error(f"⚠️  Error fetching post text: {e}")
         
         return "Post text not available"
     
@@ -333,7 +335,7 @@ class CommentsScanner:
         try:
             return self.ai_filter.filter_comments_batch(comments=comments, batch_size=30)
         except Exception as e:
-            print(f"❌ AI filtering error: {e}")
+            log.error(f"❌ AI filtering error: {e}")
             return []
 
     def _save_filter_results(self, filter_results: List[Dict], comments: List[Dict]) -> None:
@@ -375,8 +377,7 @@ def create_hourly_job(db, config, lookback_hours: int = 48):
         try:
             scanner.scan_and_filter_comments()
         except Exception as e:
-            print(f"❌ Comment scan error: {e}")
-            import traceback
-            traceback.print_exc()
+            log.error(f"❌ Comment scan error: {e}")
+            log.error("traceback", exc_info=True)
 
     return job

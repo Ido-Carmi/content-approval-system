@@ -96,7 +96,7 @@
                         </div>
                         <div class="form-check mb-2">
                             <input type="checkbox" name="skip_shabbat" class="form-check-input" id="skipShabbat" {{' checked' if config.skip_shabbat}}>
-                            <label class="form-check-label" for="skipShabbat">דלג על שבת ושישי</label>
+                            <label class="form-check-label" for="skipShabbat">דלג על שבת (בשישי — רק עד 13:00)</label>
                         </div>
                         <div class="form-check">
                             <input type="checkbox" name="skip_jewish_holidays" class="form-check-input" id="skipHolidays" {{' checked' if config.skip_jewish_holidays}}>
@@ -377,13 +377,13 @@
                             <strong>⚠️ אזהרה!</strong> פעולות אלה לא ניתנות לביטול
                         </div>
                         <div class="d-grid gap-2">
-                            <button type="button" class="btn btn-warning text-dark" onclick="if(confirm('האם למחוק את כל הערכים הממתינים?')) { document.getElementById('clearPendingForm').submit(); }">
+                            <button type="button" class="btn btn-warning text-dark" onclick="dangerConfirm('clearPendingForm', 'למחוק את כל הערכים הממתינים?')">
                                 <i class="bi bi-trash"></i> מחק ערכים ממתינים
                             </button>
-                            <button type="button" class="btn btn-warning text-dark" onclick="if(confirm('האם למחוק את כל התגובות ממסד הנתונים? (דוגמאות AI יישמרו)')) { document.getElementById('clearCommentsForm').submit(); }">
+                            <button type="button" class="btn btn-warning text-dark" onclick="dangerConfirm('clearCommentsForm', 'למחוק את כל התגובות ממסד הנתונים? (דוגמאות AI יישמרו)')">
                                 <i class="bi bi-chat-left-text"></i> מחק כל התגובות
                             </button>
-                            <button type="button" class="btn btn-danger text-white" onclick="if(confirm('האם למחוק את כל מסד הנתונים? (לא ניתן לשחזר!)')) { document.getElementById('deleteDbForm').submit(); }">
+                            <button type="button" class="btn btn-danger text-white" onclick="dangerConfirm('deleteDbForm', 'למחוק את כל מסד הנתונים? (לא ניתן לשחזר!)')">
                                 <i class="bi bi-database-x"></i> מחק את כל מסד הנתונים
                             </button>
                         </div>
@@ -448,9 +448,19 @@
 </div>
 
 <!-- Hidden forms for dangerous actions -->
-<form id="clearPendingForm" action="{{ url_for('clear_pending') }}" method="POST" style="display: none;"></form>
-<form id="clearCommentsForm" action="{{ url_for('clear_comments') }}" method="POST" style="display: none;"></form>
-<form id="deleteDbForm" action="{{ url_for('delete_database') }}" method="POST" style="display: none;"></form>
+<form id="clearPendingForm" action="{{ url_for('clear_pending') }}" method="POST" style="display: none;"><input type="hidden" name="confirm_text"></form>
+<form id="clearCommentsForm" action="{{ url_for('clear_comments') }}" method="POST" style="display: none;"><input type="hidden" name="confirm_text"></form>
+<form id="deleteDbForm" action="{{ url_for('delete_database') }}" method="POST" style="display: none;"><input type="hidden" name="confirm_text"></form>
+<script>
+function dangerConfirm(formId, message) {
+    const typed = prompt(message + '\n\nלאישור הקלד: מחק');
+    if (typed === null) return;
+    if (typed.trim() !== 'מחק') { alert('לא בוצע — יש להקליד בדיוק: מחק'); return; }
+    const form = document.getElementById(formId);
+    form.querySelector('[name=confirm_text]').value = typed.trim();
+    form.submit();
+}
+</script>
 
 <div class="row">
     <div class="col-lg-6 mx-auto">

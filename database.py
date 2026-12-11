@@ -4,6 +4,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Dict, Optional
 import time
+import logging
+
+log = logging.getLogger(__name__)
 
 class Database:
     _post_number_lock = threading.Lock()
@@ -1061,10 +1064,10 @@ class Database:
         conn.close()
         
         if total_deleted > 0:
-            print(f"🧹 Database cleanup: Deleted {total_deleted} old entries")
-            print(f"   - Approved (>24h): {approved_deleted}")
-            print(f"   - Denied (>24h): {denied_deleted}")
-            print(f"   - Published: {published_deleted}")
+            log.info(f"🧹 Database cleanup: Deleted {total_deleted} old entries")
+            log.info(f"   - Approved (>24h): {approved_deleted}")
+            log.info(f"   - Denied (>24h): {denied_deleted}")
+            log.info(f"   - Published: {published_deleted}")
         
         return total_deleted
     
@@ -1089,9 +1092,9 @@ class Database:
                 # Comment exists - don't overwrite it
                 # This preserves dismissed_at and prevents re-showing dismissed comments
                 if dismissed:
-                    print(f"   [DB] Skipping {comment_id[:30]}... (already dismissed)")
+                    log.warning(f"   [DB] Skipping {comment_id[:30]}... (already dismissed)")
                 else:
-                    print(f"   [DB] Skipping {comment_id[:30]}... (already in DB, status={status})")
+                    log.warning(f"   [DB] Skipping {comment_id[:30]}... (already in DB, status={status})")
                 conn.close()
                 return False
             
@@ -1101,7 +1104,7 @@ class Database:
             # Get filter reason - use 'clean' if no violation
             filter_reason = comment_data.get('filter_reason') or 'clean'
             
-            print(f"   [DB] Adding new comment {comment_id[:30]}... (status={initial_status})")
+            log.info(f"   [DB] Adding new comment {comment_id[:30]}... (status={initial_status})")
             
             cursor.execute('''
                 INSERT INTO hidden_comments
@@ -1136,33 +1139,33 @@ class Database:
             conn.close()
             return True
         except Exception as e:
-            print(f"Error adding comment: {e}")
+            log.error(f"Error adding comment: {e}")
             conn.close()
             return False
     
     def get_all_comments(self, filter_status: Optional[str] = None, days: int = 7) -> List[Dict]:
         """Get all comments from last N days, optionally filtered by status, excluding dismissed"""
-        print(f"   [DB] get_all_comments called: filter={filter_status}, days={days}")
+        log.info(f"   [DB] get_all_comments called: filter={filter_status}, days={days}")
         
         conn = self.get_connection()
         cursor = conn.cursor()
         
         cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-        print(f"   [DB] Cutoff date: {cutoff}")
+        log.info(f"   [DB] Cutoff date: {cutoff}")
         
         # First, check if table has any data at all
         cursor.execute('SELECT COUNT(*) as count FROM hidden_comments')
         total = cursor.fetchone()['count']
-        print(f"   [DB] Total comments in table: {total}")
+        log.info(f"   [DB] Total comments in table: {total}")
         
         # Count dismissed comments
         cursor.execute('SELECT COUNT(*) as count FROM hidden_comments WHERE dismissed_at IS NOT NULL')
         dismissed_count = cursor.fetchone()['count']
         if dismissed_count > 0:
-            print(f"   [DB] Dismissed comments (hidden from view): {dismissed_count}")
+            log.info(f"   [DB] Dismissed comments (hidden from view): {dismissed_count}")
         
         if filter_status and filter_status != 'all':
-            print(f"   [DB] Filtering by status: {filter_status}")
+            log.info(f"   [DB] Filtering by status: {filter_status}")
             cursor.execute('''
                 SELECT * FROM hidden_comments
                 WHERE created_at >= ?
@@ -1171,7 +1174,7 @@ class Database:
                 ORDER BY mentions_page DESC, created_at DESC
             ''', (cutoff, filter_status))
         else:
-            print(f"   [DB] Getting all comments (no status filter, excluding dismissed)")
+            log.info(f"   [DB] Getting all comments (no status filter, excluding dismissed)")
             cursor.execute('''
                 SELECT * FROM hidden_comments
                 WHERE created_at >= ?
@@ -1180,13 +1183,13 @@ class Database:
             ''', (cutoff,))
         
         rows = cursor.fetchall()
-        print(f"   [DB] Query returned {len(rows)} rows")
+        log.info(f"   [DB] Query returned {len(rows)} rows")
         
         conn.close()
         result = [dict(row) for row in rows]
         
         if result:
-            print(f"   [DB] First result: {result[0]}")
+            log.info(f"   [DB] First result: {result[0]}")
         
         return result
     
@@ -1255,7 +1258,7 @@ class Database:
         conn.commit()
         conn.close()
         
-        print(f"🗑️ Cleared {deleted} comments from database (AI examples preserved)")
+        log.info(f"🗑️ Cleared {deleted} comments from database (AI examples preserved)")
         return deleted
     
     def cleanup_old_comments(self, days: int = 7) -> int:
@@ -1281,7 +1284,7 @@ class Database:
         conn.close()
         
         if deleted > 0:
-            print(f"🧹 Cleaned up {deleted} comments older than {days} days (preserved AI examples)")
+            log.info(f"🧹 Cleaned up {deleted} comments older than {days} days (preserved AI examples)")
         
         return deleted
     
@@ -1337,7 +1340,7 @@ class Database:
                 ))
                 promoted_ids.append(row['comment_id'])
             except Exception as e:
-                print(f"⚠️  Failed to promote comment {row['comment_id']} to dead-letter: {e}")
+                log.error(f"⚠️  Failed to promote comment {row['comment_id']} to dead-letter: {e}")
         # Only delete from retry queue entries that were successfully promoted
         for cid in promoted_ids:
             cursor.execute('DELETE FROM comment_queue WHERE comment_id = ?', (cid,))
@@ -1512,13 +1515,13 @@ class Database:
         # Debug: Check what's in the table
         cursor.execute('SELECT COUNT(*) as count FROM post_tracking')
         count = cursor.fetchone()['count']
-        print(f"   [DEBUG] post_tracking has {count} posts")
+        log.debug(f"   [DEBUG] post_tracking has {count} posts")
         
         cursor.execute('SELECT post_id, last_fetch_time FROM post_tracking ORDER BY last_fetch_time DESC LIMIT 3')
         sample = cursor.fetchall()
         for row in sample:
             fetch_time = row['last_fetch_time'] if row['last_fetch_time'] else 'NULL'
-            print(f"   [DEBUG] Post {row['post_id'][:20]}...: last_fetch={fetch_time}")
+            log.debug(f"   [DEBUG] Post {row['post_id'][:20]}...: last_fetch={fetch_time}")
         
         cursor.execute('''
             SELECT MAX(last_fetch_time) as last_fetch
@@ -1530,7 +1533,7 @@ class Database:
         conn.close()
         
         last_fetch = row['last_fetch'] if row and row['last_fetch'] else None
-        print(f"   [DEBUG] Returning last_fetch_time: {last_fetch}")
+        log.debug(f"   [DEBUG] Returning last_fetch_time: {last_fetch}")
         return last_fetch
     
     def update_last_fetch_time(self, post_id: str) -> bool:
@@ -1550,7 +1553,7 @@ class Database:
         conn.close()
         
         if not success:
-            print(f"   ⚠️  Failed to update last_fetch_time for {post_id} - post not in tracking table")
+            log.error(f"   ⚠️  Failed to update last_fetch_time for {post_id} - post not in tracking table")
         
         return success
     
@@ -1571,7 +1574,7 @@ class Database:
         conn.close()
         
         if success:
-            print(f"✅ Marked comment as dismissed: {comment_id}")
+            log.info(f"✅ Marked comment as dismissed: {comment_id}")
         
         return success
     
@@ -1603,7 +1606,7 @@ class Database:
         conn.commit()
         conn.close()
         if deleted > 0:
-            print(f"🗑️  Cleaned up {deleted} old post_tracking entries (>{days} days inactive)")
+            log.info(f"🗑️  Cleaned up {deleted} old post_tracking entries (>{days} days inactive)")
         return deleted
 
     def cleanup_old_dismissed_comments(self, days: int = 7) -> int:
@@ -1631,9 +1634,9 @@ class Database:
         conn.close()
 
         if deleted > 0:
-            print(f"🗑️  Cleaned up {deleted} dismissed comments older than {days} days")
+            log.info(f"🗑️  Cleaned up {deleted} dismissed comments older than {days} days")
         if failed_deleted > 0:
-            print(f"🗑️  Cleaned up {failed_deleted} failed comments older than {days} days")
+            log.error(f"🗑️  Cleaned up {failed_deleted} failed comments older than {days} days")
 
         return deleted
     
@@ -1712,7 +1715,7 @@ class Database:
         
         conn.commit()
         conn.close()
-        print(f"📝 Logged AI feedback: {feedback_type} for comment {comment_id}")
+        log.info(f"📝 Logged AI feedback: {feedback_type} for comment {comment_id}")
         return True
     
     def get_unsent_feedback(self) -> List[Dict]:
@@ -1774,7 +1777,7 @@ class Database:
             ''', (category, comment_text))
             
             if cursor.fetchone():
-                print(f"   Example already exists in {category}")
+                log.info(f"   Example already exists in {category}")
                 conn.close()
                 return False
             
@@ -1816,7 +1819,7 @@ class Database:
                     DELETE FROM ai_examples WHERE id = ?
                 ''', (most_similar_id,))
                 
-                print(f"   Replaced similar example in {category} (similarity: {max_similarity:.2f})")
+                log.info(f"   Replaced similar example in {category} (similarity: {max_similarity:.2f})")
             
             # Insert new example
             cursor.execute('''
@@ -1828,11 +1831,11 @@ class Database:
             conn.commit()
             conn.close()
             
-            print(f"✅ Added example to {category}")
+            log.info(f"✅ Added example to {category}")
             return True
             
         except Exception as e:
-            print(f"❌ Error adding example: {e}")
+            log.error(f"❌ Error adding example: {e}")
             conn.close()
             return False
     
@@ -1908,10 +1911,10 @@ class Database:
             
             conn.commit()
             conn.close()
-            print(f"📊 Saved training data: {admin_label} for {comment_id[:30]}...")
+            log.info(f"📊 Saved training data: {admin_label} for {comment_id[:30]}...")
             return True
         except Exception as e:
-            print(f"❌ Error saving training data: {e}")
+            log.error(f"❌ Error saving training data: {e}")
             return False
     
     def get_training_data_stats(self) -> Dict:
@@ -2619,7 +2622,7 @@ class Database:
         conn = self.get_connection()
         cursor = conn.cursor()
         cutoff = (datetime.now() - timedelta(days=days)).isoformat()
-        print(f"[ig-backfill] backfilling from post_tracking published after {cutoff}")
+        log.info(f"[ig-backfill] backfilling from post_tracking published after {cutoff}")
 
         # Prefer full text from entries; fall back to post_tracking (truncated to ~200 chars)
         cursor.execute('''
@@ -2639,7 +2642,7 @@ class Database:
               AND pt.published_at >= ?
         ''', (cutoff,))
         count = cursor.rowcount
-        print(f"[ig-backfill] inserted {count} row(s) (full text from entries where available)")
+        log.info(f"[ig-backfill] inserted {count} row(s) (full text from entries where available)")
 
         # Also pull any published entries not yet in the log
         cursor.execute('''
@@ -2652,7 +2655,7 @@ class Database:
               AND post_number IS NOT NULL
         ''')
         count2 = cursor.rowcount
-        print(f"[ig-backfill] inserted {count2} additional row(s) from entries table")
+        log.info(f"[ig-backfill] inserted {count2} additional row(s) from entries table")
 
         # Update existing rows whose text came from post_tracking (short) with full text
         cursor.execute('''
@@ -2668,11 +2671,11 @@ class Database:
               AND LENGTH(text) < 300
         ''')
         updated = cursor.rowcount
-        print(f"[ig-backfill] updated {updated} row(s) with full text from entries")
+        log.info(f"[ig-backfill] updated {updated} row(s) with full text from entries")
 
         conn.commit()
         conn.close()
         total = count + count2
-        print(f"[ig-backfill] total: {total} row(s) in instagram_post_log")
+        log.info(f"[ig-backfill] total: {total} row(s) in instagram_post_log")
         return total
 

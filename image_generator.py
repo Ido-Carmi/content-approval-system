@@ -12,6 +12,9 @@ import io
 import os
 import re
 from typing import Optional
+import logging
+
+log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -91,9 +94,9 @@ LINE_SPACING     = 28
 def _find_font(candidates: list[str]) -> str:
     for path in candidates:
         if os.path.exists(path):
-            print(f"   [imggen] font found: {path}")
+            log.info(f"   [imggen] font found: {path}")
             return path
-    print(f"   [imggen] ⚠️  no font found in candidates, using default")
+    log.warning(f"   [imggen] ⚠️  no font found in candidates, using default")
     return candidates[0]
 
 
@@ -125,7 +128,7 @@ try:
     HAS_RAQM = _pil_features.check_feature('raqm')
 except Exception:
     HAS_RAQM = False
-print(f"[imggen] RAQM support: {HAS_RAQM}")
+log.info(f"[imggen] RAQM support: {HAS_RAQM}")
 
 
 # ---------------------------------------------------------------------------
@@ -135,19 +138,19 @@ print(f"[imggen] RAQM support: {HAS_RAQM}")
 def _load_font(path: str, size: int, weight: int = 400):
     from PIL import ImageFont
     if not os.path.exists(path):
-        print(f"   [imggen] ⚠️  font missing: {path}, using default")
+        log.warning(f"   [imggen] ⚠️  font missing: {path}, using default")
         return ImageFont.load_default()
     try:
         f = ImageFont.truetype(path, size)
         # Set variable font weight axis if supported (Pillow 9.2+)
         try:
             f.set_variation_by_axes([weight])
-            print(f"   [imggen] ✓ {os.path.basename(path)} {size}px weight={weight}")
+            log.info(f"   [imggen] ✓ {os.path.basename(path)} {size}px weight={weight}")
         except Exception:
-            print(f"   [imggen] ✓ {os.path.basename(path)} {size}px (fixed weight)")
+            log.info(f"   [imggen] ✓ {os.path.basename(path)} {size}px (fixed weight)")
         return f
     except Exception as e:
-        print(f"   [imggen] ❌ font error: {e}")
+        log.error(f"   [imggen] ❌ font error: {e}")
         return ImageFont.load_default()
 
 
@@ -221,9 +224,9 @@ def _wrap_rtl(text: str, font, max_width: int, draw) -> list[str]:
             line = ' '.join(current)
             visual_lines.append(line if HAS_RAQM else line[::-1])
 
-    print(f"   [imggen] RAQM={HAS_RAQM}, {len(visual_lines)} line(s) after wrap")
+    log.info(f"   [imggen] RAQM={HAS_RAQM}, {len(visual_lines)} line(s) after wrap")
     for i, l in enumerate(visual_lines):
-        print(f"   [imggen]   [{i+1}] '{l[:50]}'")
+        log.info(f"   [imggen]   [{i+1}] '{l[:50]}'")
     return visual_lines
 
 
@@ -322,12 +325,12 @@ def generate_confession_slides(
         palette = PALETTES.get(palette)
     pal = palette or PALETTES['ground']
 
-    print(f"\n[imggen] === generate_confession_slides ===")
-    print(f"[imggen] post #{post_number}  |  font: {os.path.basename(FONT_BODY)}  "
+    log.info(f"[imggen] === generate_confession_slides ===")
+    log.info(f"[imggen] post #{post_number}  |  font: {os.path.basename(FONT_BODY)}  "
           f"|  palette bg={pal['bg']}")
 
     text = _clean_text(text)
-    print(f"[imggen] text ({len(text)} chars): {text[:100]}")
+    log.info(f"[imggen] text ({len(text)} chars): {text[:100]}")
 
     bp = body_font_path or FONT_BODY
     hp = bold_font_path or FONT_BOLD
@@ -351,7 +354,7 @@ def generate_confession_slides(
         lines      = _wrap_rtl(text, body_font, usable_w, tmp_draw)
         lh         = _line_height(body_font, tmp_draw)
 
-    print(f"[imggen] final font={font_size}px, lines={len(lines)}, "
+    log.info(f"[imggen] final font={font_size}px, lines={len(lines)}, "
           f"total_h={len(lines)*lh}px / {text_area}px available")
 
     bold_font = _load_font(hp, FONT_SIZE_HEADER, weight=700)
@@ -390,7 +393,7 @@ def generate_confession_slides(
     n_slides = min(10, max(1, math.ceil(total_content / lines_per_page)))
     target   = total_content / n_slides      # float — aim for this per slide
 
-    print(f"[imggen] {len(raw_sentences)} sentence(s), {total_content} lines "
+    log.info(f"[imggen] {len(raw_sentences)} sentence(s), {total_content} lines "
           f"→ {n_slides} slide(s), target={target:.1f} lines/slide")
 
     pages: list[list[str]] = []
@@ -424,7 +427,7 @@ def generate_confession_slides(
         pages.append(cur)
 
     pages = [p for p in pages if any(l for l in p)][:10]
-    print(f"[imggen] {len(pages)} slide(s) after sentence distribution")
+    log.info(f"[imggen] {len(pages)} slide(s) after sentence distribution")
 
     slides = []
     for idx, page_lines in enumerate(pages):
@@ -446,7 +449,7 @@ def slides_to_bytes(slides: list) -> list[bytes]:
         size_kb = buf.tell() // 1024
         buf.seek(0)
         result.append(buf.read())
-        print(f"[imggen] slide {i+1}: {size_kb} KB")
+        log.info(f"[imggen] slide {i+1}: {size_kb} KB")
     return result
 
 
@@ -464,4 +467,4 @@ if __name__ == '__main__':
     for i, slide in enumerate(slides):
         path = f'/tmp/ig_test/slide_{i+1}.jpg'
         slide.save(path, quality=92)
-        print(f'Saved {path}')
+        log.info(f'Saved {path}')

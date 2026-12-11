@@ -1,8 +1,11 @@
 import resend
 from typing import List, Optional
-from config import load_config, save_config
+from config import load_config, update_config
 from datetime import datetime
 import pytz
+import logging
+
+log = logging.getLogger(__name__)
 
 class NotificationHandler:
     def __init__(self):
@@ -18,10 +21,8 @@ class NotificationHandler:
     
     def save_last_alert_time(self):
         """Save the last time empty window alert was sent"""
-        config = load_config()
         israel_tz = pytz.timezone('Asia/Jerusalem')
-        config['last_empty_window_alert'] = datetime.now(israel_tz).isoformat()
-        save_config(config)
+        update_config(last_empty_window_alert=datetime.now(israel_tz).isoformat())
     
     def should_send_empty_window_alert(self) -> bool:
         """Check if enough time has passed since last empty window alert (1 hour)"""
@@ -53,19 +54,19 @@ class NotificationHandler:
         notifications_enabled = config.get('notifications_enabled', False)
         
         if not notifications_enabled:
-            print("Notifications are disabled")
+            log.info("Notifications are disabled")
             return False
         
         if not api_key:
-            print("❌ Resend API key not configured")
+            log.error("❌ Resend API key not configured")
             return False
         
         if not from_email:
-            print("❌ Resend from email not configured")
+            log.error("❌ Resend from email not configured")
             return False
         
         if not notification_emails:
-            print("No notification email addresses configured")
+            log.info("No notification email addresses configured")
             return False
         
         try:
@@ -79,11 +80,11 @@ class NotificationHandler:
             }
             
             result = resend.Emails.send(params)
-            print(f"✅ Notification sent via Resend to {', '.join(notification_emails)} (id: {result.get('id', '?')})")
+            log.info(f"✅ Notification sent via Resend to {', '.join(notification_emails)} (id: {result.get('id', '?')})")
             return True
             
         except Exception as e:
-            print(f"❌ Failed to send notification via Resend: {str(e)}")
+            log.error(f"❌ Failed to send notification via Resend: {str(e)}")
             return False
     
     def send_pending_threshold_alert(self, pending_count: int, next_empty_window: Optional[str] = None):
@@ -121,7 +122,7 @@ class NotificationHandler:
     def send_empty_window_alert(self, next_empty_window: str, pending_count: int):
         """Send alert when there's an empty window in the next 24 hours"""
         if not self.should_send_empty_window_alert():
-            print("Skipping empty window alert - sent less than 1 hour ago")
+            log.warning("Skipping empty window alert - sent less than 1 hour ago")
             return
         
         subject = f"⏰ Empty Posting Window - {next_empty_window}"

@@ -16,12 +16,13 @@ from typing import Optional
 import cloudinary
 import cloudinary.uploader
 import requests
+from config import GRAPH_API_BASE
 
 log = logging.getLogger(__name__)
 
 
 class InstagramHandler:
-    API_BASE = "https://graph.facebook.com/v21.0"
+    API_BASE = GRAPH_API_BASE
 
     def __init__(
         self,
@@ -31,12 +32,12 @@ class InstagramHandler:
         cloudinary_api_key: str,
         cloudinary_api_secret: str,
     ):
-        print(f"[instagram] Initialising InstagramHandler")
-        print(f"[instagram]   ig_business_account_id = {ig_business_account_id}")
-        print(f"[instagram]   access_token            = {access_token[:15]}...{access_token[-6:]} (len={len(access_token)})")
-        print(f"[instagram]   cloudinary_cloud_name   = {cloudinary_cloud_name}")
-        print(f"[instagram]   cloudinary_api_key      = {cloudinary_api_key[:6]}... (len={len(cloudinary_api_key)})")
-        print(f"[instagram]   cloudinary_api_secret   = {'*' * min(len(cloudinary_api_secret), 8)} (len={len(cloudinary_api_secret)})")
+        log.info(f"[instagram] Initialising InstagramHandler")
+        log.info(f"[instagram]   ig_business_account_id = {ig_business_account_id}")
+        log.info(f"[instagram]   access_token            = {access_token[:15]}...{access_token[-6:]} (len={len(access_token)})")
+        log.info(f"[instagram]   cloudinary_cloud_name   = {cloudinary_cloud_name}")
+        log.info(f"[instagram]   cloudinary_api_key      = {cloudinary_api_key[:6]}... (len={len(cloudinary_api_key)})")
+        log.info(f"[instagram]   cloudinary_api_secret   = {'*' * min(len(cloudinary_api_secret), 8)} (len={len(cloudinary_api_secret)})")
 
         self.ig_id        = ig_business_account_id
         self.access_token = access_token
@@ -46,7 +47,7 @@ class InstagramHandler:
             api_secret=cloudinary_api_secret,
             secure=True,
         )
-        print(f"[instagram] ✅ InstagramHandler ready")
+        log.info(f"[instagram] ✅ InstagramHandler ready")
 
     # ------------------------------------------------------------------
     # Cloudinary
@@ -57,15 +58,15 @@ class InstagramHandler:
     ) -> list[str]:
         """Upload one or more JPEG images to Cloudinary.
         Returns list of secure_url strings in the same order."""
-        print(f"\n[instagram] === upload_images_to_cloudinary ===")
-        print(f"[instagram] base_public_id = {base_public_id}")
-        print(f"[instagram] uploading {len(images_bytes)} image(s)")
+        log.info(f"[instagram] === upload_images_to_cloudinary ===")
+        log.info(f"[instagram] base_public_id = {base_public_id}")
+        log.info(f"[instagram] uploading {len(images_bytes)} image(s)")
 
         urls = []
         for i, data in enumerate(images_bytes):
             pid = base_public_id if len(images_bytes) == 1 else f"{base_public_id}_slide{i+1}"
             size_kb = len(data) // 1024
-            print(f"[instagram]   uploading slide {i+1}/{len(images_bytes)}: "
+            log.info(f"[instagram]   uploading slide {i+1}/{len(images_bytes)}: "
                   f"public_id={pid}, size={size_kb} KB")
             try:
                 result = cloudinary.uploader.upload(
@@ -77,26 +78,26 @@ class InstagramHandler:
                 )
                 url = result['secure_url']
                 urls.append(url)
-                print(f"[instagram]   ✅ slide {i+1} uploaded → {url}")
-                print(f"[instagram]      width={result.get('width')}, height={result.get('height')}, "
+                log.info(f"[instagram]   ✅ slide {i+1} uploaded → {url}")
+                log.info(f"[instagram]      width={result.get('width')}, height={result.get('height')}, "
                       f"bytes={result.get('bytes')}, format={result.get('format')}")
             except Exception as e:
-                print(f"[instagram]   ❌ Cloudinary upload failed for slide {i+1}: {e}")
+                log.error(f"[instagram]   ❌ Cloudinary upload failed for slide {i+1}: {e}")
                 raise
 
-        print(f"[instagram] all {len(urls)} image(s) uploaded")
+        log.info(f"[instagram] all {len(urls)} image(s) uploaded")
         return urls
 
     def delete_from_cloudinary(self, base_public_id: str, count: int = 1):
         """Delete uploaded images from Cloudinary after successful IG publish."""
-        print(f"[instagram] deleting {count} Cloudinary asset(s) with base_id={base_public_id}")
+        log.info(f"[instagram] deleting {count} Cloudinary asset(s) with base_id={base_public_id}")
         for i in range(count):
             pid = base_public_id if count == 1 else f"{base_public_id}_slide{i+1}"
             try:
                 result = cloudinary.uploader.destroy(pid, resource_type='image')
-                print(f"[instagram]   deleted {pid} → result={result}")
+                log.info(f"[instagram]   deleted {pid} → result={result}")
             except Exception as e:
-                print(f"[instagram]   ⚠️  delete failed for {pid}: {e}")
+                log.error(f"[instagram]   ⚠️  delete failed for {pid}: {e}")
 
     # ------------------------------------------------------------------
     # Instagram Graph API
@@ -106,19 +107,19 @@ class InstagramHandler:
         url      = f"{self.API_BASE}/{path}"
         safe_data = {k: (v[:30] + '...' if isinstance(v, str) and len(v) > 30 else v)
                      for k, v in data.items() if k != 'access_token'}
-        print(f"[instagram] POST {url}")
-        print(f"[instagram]   payload (no token): {safe_data}")
+        log.info(f"[instagram] POST {url}")
+        log.info(f"[instagram]   payload (no token): {safe_data}")
 
         full_data = {**data, 'access_token': self.access_token}
         try:
             resp = requests.post(url, data=full_data, timeout=30)
         except Exception as e:
-            print(f"[instagram] ❌ request exception: {e}")
+            log.error(f"[instagram] ❌ request exception: {e}")
             raise
 
-        print(f"[instagram]   HTTP {resp.status_code}")
+        log.info(f"[instagram]   HTTP {resp.status_code}")
         body = resp.json()
-        print(f"[instagram]   response body: {body}")
+        log.info(f"[instagram]   response body: {body}")
 
         if resp.status_code != 200 or 'error' in body:
             raise Exception(f"IG API error on POST {path}: {body}")
@@ -127,18 +128,18 @@ class InstagramHandler:
     def _get(self, path: str, params: dict = None) -> dict:
         url    = f"{self.API_BASE}/{path}"
         safe_p = {k: v for k, v in (params or {}).items() if k != 'access_token'}
-        print(f"[instagram] GET {url} params={safe_p}")
+        log.info(f"[instagram] GET {url} params={safe_p}")
 
         full_params = {**(params or {}), 'access_token': self.access_token}
         try:
             resp = requests.get(url, params=full_params, timeout=10)
         except Exception as e:
-            print(f"[instagram] ❌ request exception: {e}")
+            log.error(f"[instagram] ❌ request exception: {e}")
             raise
 
-        print(f"[instagram]   HTTP {resp.status_code}")
+        log.info(f"[instagram]   HTTP {resp.status_code}")
         body = resp.json()
-        print(f"[instagram]   response body: {body}")
+        log.info(f"[instagram]   response body: {body}")
 
         if resp.status_code != 200 or 'error' in body:
             raise Exception(f"IG API error on GET {path}: {body}")
@@ -148,10 +149,10 @@ class InstagramHandler:
                                 caption: Optional[str],
                                 is_carousel_item: bool = False) -> str:
         """Create a single-image media container. Returns creation_id."""
-        print(f"\n[instagram] _create_image_container(is_carousel_item={is_carousel_item})")
-        print(f"[instagram]   image_url = {image_url}")
+        log.info(f"[instagram] _create_image_container(is_carousel_item={is_carousel_item})")
+        log.info(f"[instagram]   image_url = {image_url}")
         if caption:
-            print(f"[instagram]   caption ({len(caption)} chars) = {caption[:80]}...")
+            log.info(f"[instagram]   caption ({len(caption)} chars) = {caption[:80]}...")
 
         data: dict = {'image_url': image_url}
         if is_carousel_item:
@@ -161,14 +162,14 @@ class InstagramHandler:
 
         body = self._post(f"{self.ig_id}/media", data)
         creation_id = body['id']
-        print(f"[instagram] ✅ container created: {creation_id}")
+        log.info(f"[instagram] ✅ container created: {creation_id}")
         return creation_id
 
     def _create_carousel_container(self, child_ids: list[str], caption: str) -> str:
         """Create the carousel container that wraps child image containers."""
-        print(f"\n[instagram] _create_carousel_container({len(child_ids)} children)")
-        print(f"[instagram]   child_ids = {child_ids}")
-        print(f"[instagram]   caption ({len(caption)} chars) = {caption[:80]}...")
+        log.info(f"[instagram] _create_carousel_container({len(child_ids)} children)")
+        log.info(f"[instagram]   child_ids = {child_ids}")
+        log.info(f"[instagram]   caption ({len(caption)} chars) = {caption[:80]}...")
 
         body = self._post(f"{self.ig_id}/media", {
             'media_type': 'CAROUSEL',
@@ -176,7 +177,7 @@ class InstagramHandler:
             'caption':    caption,
         })
         creation_id = body['id']
-        print(f"[instagram] ✅ carousel container created: {creation_id}")
+        log.info(f"[instagram] ✅ carousel container created: {creation_id}")
         return creation_id
 
     # Error subcode Meta returns while a media container is still processing
@@ -194,17 +195,17 @@ class InstagramHandler:
             try:
                 body = self._get(creation_id, {'fields': 'status_code'})
             except Exception as e:
-                print(f"[instagram]   status check failed for {creation_id}, proceeding anyway: {e}")
+                log.error(f"[instagram]   status check failed for {creation_id}, proceeding anyway: {e}")
                 return
             status = body.get('status_code')
-            print(f"[instagram]   container {creation_id} status_code={status} (waited {waited}s)")
+            log.info(f"[instagram]   container {creation_id} status_code={status} (waited {waited}s)")
             if status == 'FINISHED':
                 return
             if status == 'ERROR':
                 raise Exception(f"IG media container {creation_id} failed processing (status_code=ERROR)")
             time.sleep(poll_interval)
             waited += poll_interval
-        print(f"[instagram]   ⚠️ container {creation_id} still not FINISHED after {max_wait_seconds}s, trying publish anyway")
+        log.warning(f"[instagram]   ⚠️ container {creation_id} still not FINISHED after {max_wait_seconds}s, trying publish anyway")
 
     def _publish_container(self, creation_id: str,
                             max_retries: int = 4,
@@ -213,7 +214,7 @@ class InstagramHandler:
         Retries with backoff if Instagram reports the media isn't ready yet
         (error_subcode 2207027) — this is transient and normally resolves
         within a few seconds."""
-        print(f"\n[instagram] _publish_container(creation_id={creation_id})")
+        log.info(f"[instagram] _publish_container(creation_id={creation_id})")
 
         self._wait_for_container_ready(creation_id)
 
@@ -225,13 +226,13 @@ class InstagramHandler:
                     'creation_id': creation_id,
                 })
                 ig_post_id = body['id']
-                print(f"[instagram] ✅ published! ig_post_id = {ig_post_id}")
+                log.info(f"[instagram] ✅ published! ig_post_id = {ig_post_id}")
                 return ig_post_id
             except Exception as e:
                 not_ready = str(self._MEDIA_NOT_READY_SUBCODE) in str(e)
                 if not_ready and attempt <= max_retries:
                     wait = retry_delay * attempt
-                    print(f"[instagram]   media not ready (attempt {attempt}/{max_retries}), "
+                    log.info(f"[instagram]   media not ready (attempt {attempt}/{max_retries}), "
                           f"retrying in {wait}s...")
                     time.sleep(wait)
                     continue
@@ -254,43 +255,43 @@ class InstagramHandler:
           3. Delete from Cloudinary after success.
         Returns {'ig_post_id': str, 'slides': int}.
         """
-        print(f"\n[instagram] ========== publish_post ==========")
-        print(f"[instagram] ig_id          = {self.ig_id}")
-        print(f"[instagram] base_public_id = {base_public_id}")
-        print(f"[instagram] slides count   = {len(images_bytes)}")
-        print(f"[instagram] caption length = {len(caption)} chars")
-        print(f"[instagram] caption preview: {caption[:120]}...")
+        log.info(f"[instagram] ========== publish_post ==========")
+        log.info(f"[instagram] ig_id          = {self.ig_id}")
+        log.info(f"[instagram] base_public_id = {base_public_id}")
+        log.info(f"[instagram] slides count   = {len(images_bytes)}")
+        log.info(f"[instagram] caption length = {len(caption)} chars")
+        log.info(f"[instagram] caption preview: {caption[:120]}...")
 
         n = len(images_bytes)
 
         # Step 1: Cloudinary upload
-        print(f"\n[instagram] STEP 1: Upload to Cloudinary")
+        log.info(f"[instagram] STEP 1: Upload to Cloudinary")
         urls = self.upload_images_to_cloudinary(images_bytes, base_public_id)
 
         # Step 2: IG API
         if n == 1:
-            print(f"\n[instagram] STEP 2a: Single-image publish")
+            log.info(f"[instagram] STEP 2a: Single-image publish")
             creation_id = self._create_image_container(urls[0], caption)
         else:
-            print(f"\n[instagram] STEP 2a: Carousel — creating {n} child containers")
+            log.info(f"[instagram] STEP 2a: Carousel — creating {n} child containers")
             child_ids = []
             for idx, url in enumerate(urls):
-                print(f"[instagram]   child {idx+1}/{n}: {url}")
+                log.info(f"[instagram]   child {idx+1}/{n}: {url}")
                 cid = self._create_image_container(url, caption=None, is_carousel_item=True)
                 child_ids.append(cid)
-                print(f"[instagram]   child {idx+1} id = {cid}")
-            print(f"\n[instagram] STEP 2b: Creating carousel container")
+                log.info(f"[instagram]   child {idx+1} id = {cid}")
+            log.info(f"[instagram] STEP 2b: Creating carousel container")
             creation_id = self._create_carousel_container(child_ids, caption)
 
-        print(f"\n[instagram] STEP 3: Publishing container {creation_id}")
+        log.info(f"[instagram] STEP 3: Publishing container {creation_id}")
         ig_post_id = self._publish_container(creation_id)
 
-        print(f"\n[instagram] STEP 4: Cleanup Cloudinary")
+        log.info(f"[instagram] STEP 4: Cleanup Cloudinary")
         self.delete_from_cloudinary(base_public_id, count=n)
 
         result = {'ig_post_id': ig_post_id, 'slides': n}
-        print(f"\n[instagram] ✅ publish_post complete: {result}")
-        print(f"[instagram] ==========================================")
+        log.info(f"[instagram] ✅ publish_post complete: {result}")
+        log.info(f"[instagram] ==========================================")
         return result
 
     # ------------------------------------------------------------------
@@ -311,16 +312,16 @@ class InstagramHandler:
                 if cap.split('\n', 1)[0].strip() == target:
                     return True
         except Exception as e:
-            print(f"[instagram] was_recently_posted check failed: {e}")
+            log.error(f"[instagram] was_recently_posted check failed: {e}")
         return False
 
     def test_connection(self) -> bool:
         """Return True if the IG Business Account ID is reachable."""
-        print(f"[instagram] test_connection() for ig_id={self.ig_id}")
+        log.info(f"[instagram] test_connection() for ig_id={self.ig_id}")
         try:
             data = self._get(self.ig_id, {'fields': 'id,name,username'})
-            print(f"[instagram] ✅ connection OK: {data}")
+            log.info(f"[instagram] ✅ connection OK: {data}")
             return True
         except Exception as e:
-            print(f"[instagram] ❌ connection failed: {e}")
+            log.error(f"[instagram] ❌ connection failed: {e}")
             return False

@@ -7,6 +7,9 @@ Batch processing for cost efficiency
 import os
 from typing import List, Dict
 import json
+import logging
+
+log = logging.getLogger(__name__)
 
 
 def build_comment_filter(config: dict, db=None):
@@ -38,7 +41,7 @@ class CommentFilter:
             import openai
             self.client = openai.OpenAI(api_key=api_key)
         except ImportError:
-            print("⚠️  OpenAI package not installed. Run: pip install openai")
+            log.warning("⚠️  OpenAI package not installed. Run: pip install openai")
             self.client = None
     
     def _build_system_prompt(self) -> str:
@@ -126,10 +129,10 @@ Some military/army discussion is okay, but partisan politics, hate speech, and s
                 
                 total_examples = sum(len(v) for v in examples.values())
                 if total_examples > 0:
-                    print(f"   [AI] Using {total_examples} curated examples across 9 categories")
+                    log.info(f"   [AI] Using {total_examples} curated examples across 9 categories")
                 
             except Exception as e:
-                print(f"   [AI] Warning: Could not load examples: {e}")
+                log.warning(f"   [AI] Warning: Could not load examples: {e}")
         
         base_prompt += """
 
@@ -168,7 +171,7 @@ Respond ONLY with valid JSON array, no markdown formatting:
             ]
         """
         if not self.client:
-            print("❌ OpenAI client not initialized")
+            log.error("❌ OpenAI client not initialized")
             return []
         
         all_results = []
@@ -180,9 +183,9 @@ Respond ONLY with valid JSON array, no markdown formatting:
             try:
                 results = self._filter_batch(batch)
                 all_results.extend(results)
-                print(f"✅ Filtered batch {i//batch_size + 1}: {len(results)} comments")
+                log.info(f"✅ Filtered batch {i//batch_size + 1}: {len(results)} comments")
             except Exception as e:
-                print(f"❌ Error filtering batch {i//batch_size + 1}: {e}")
+                log.error(f"❌ Error filtering batch {i//batch_size + 1}: {e}")
                 
                 # On error, queue these comments for retry
                 for comment in batch:
@@ -246,14 +249,14 @@ Return JSON array with moderation results."""
                 
                 results_data = json.loads(content)
                 
-                print(f"   [AI] Response type: {type(results_data)}")
-                print(f"   [AI] Response keys: {results_data.keys() if isinstance(results_data, dict) else 'N/A'}")
+                log.info(f"   [AI] Response type: {type(results_data)}")
+                log.info(f"   [AI] Response keys: {results_data.keys() if isinstance(results_data, dict) else 'N/A'}")
                 
                 # Handle both array and object with array
                 if isinstance(results_data, dict):
                     # Check if it's a single comment result (has 'id' and 'hide' keys)
                     if 'id' in results_data and 'hide' in results_data:
-                        print(f"   [AI] Single comment result returned as dict, wrapping in list")
+                        log.info(f"   [AI] Single comment result returned as dict, wrapping in list")
                         results_data = [results_data]
                     # Try different possible keys
                     elif 'results' in results_data:
@@ -266,7 +269,7 @@ Return JSON array with moderation results."""
                     elif 'moderation' in results_data:
                         results_data = results_data['moderation']
                     else:
-                        print(f"   [AI] Unexpected dict structure: {list(results_data.keys())[:5]}")
+                        log.info(f"   [AI] Unexpected dict structure: {list(results_data.keys())[:5]}")
                         # Try to find any list value first
                         found_list = False
                         for key, value in results_data.items():
@@ -278,23 +281,23 @@ Return JSON array with moderation results."""
                             # Dict values might be individual result objects (indexed dict)
                             values = list(results_data.values())
                             if values and all(isinstance(v, dict) for v in values):
-                                print(f"   [AI] Treating dict values as result list ({len(values)} items)")
+                                log.info(f"   [AI] Treating dict values as result list ({len(values)} items)")
                                 results_data = values
                             else:
-                                print(f"   [AI] Treating entire dict as single result")
+                                log.info(f"   [AI] Treating entire dict as single result")
                                 results_data = [results_data]
 
                 # Ensure we have a list
                 if not isinstance(results_data, list):
-                    print(f"   [AI] ERROR: Expected list, got {type(results_data)} — returning empty")
-                    print(f"   [AI] Data: {str(results_data)[:200]}")
+                    log.error(f"   [AI] ERROR: Expected list, got {type(results_data)} — returning empty")
+                    log.info(f"   [AI] Data: {str(results_data)[:200]}")
                     results_data = []
                 
                 # Convert to our format
                 results = []
                 for item in results_data:
                     if not isinstance(item, dict):
-                        print(f"   [AI] WARNING: Skipping non-dict item: {item}")
+                        log.warning(f"   [AI] WARNING: Skipping non-dict item: {item}")
                         continue
                         
                     confidence = item.get('confidence')
@@ -312,16 +315,16 @@ Return JSON array with moderation results."""
                         'needs_retry': False
                     })
                 
-                print(f"   [AI] Parsed {len(results)} results successfully")
+                log.info(f"   [AI] Parsed {len(results)} results successfully")
                 return results
                 
             except json.JSONDecodeError as e:
-                print(f"⚠️  JSON parse error: {e}")
-                print(f"Response content: {content[:500]}")
+                log.error(f"⚠️  JSON parse error: {e}")
+                log.info(f"Response content: {content[:500]}")
                 raise
             
         except Exception as e:
-            print(f"❌ OpenAI API error: {e}")
+            log.error(f"❌ OpenAI API error: {e}")
             raise
     
     def test_filter(self, test_comments: List[str]) -> None:
@@ -339,22 +342,22 @@ Return JSON array with moderation results."""
             for i, text in enumerate(test_comments)
         ]
         
-        print("\n🧪 Testing Comment Filter...")
-        print("=" * 60)
+        log.info("🧪 Testing Comment Filter...")
+        log.debug("=" * 60)
         
         results = self.filter_comments_batch(comments)
         
         for i, result in enumerate(results):
             comment_text = test_comments[i]
-            print(f"\n📝 Comment {i+1}: {comment_text[:50]}...")
-            print(f"   Hide: {result['should_hide']}")
-            print(f"   Reason: {result['reason']}")
-            print(f"   Explanation: {result['explanation']}")
+            log.info(f"📝 Comment {i+1}: {comment_text[:50]}...")
+            log.info(f"   Hide: {result['should_hide']}")
+            log.info(f"   Reason: {result['reason']}")
+            log.info(f"   Explanation: {result['explanation']}")
         
-        print("\n" + "=" * 60)
+        log.info("" + "=" * 60)
         
         hidden_count = sum(1 for r in results if r['should_hide'])
-        print(f"📊 Results: {hidden_count}/{len(results)} comments would be hidden")
+        log.info(f"📊 Results: {hidden_count}/{len(results)} comments would be hidden")
 
 
 # Example test function
@@ -364,7 +367,7 @@ def test_comment_filter():
     # You need to set your OpenAI API key
     api_key = os.getenv('OPENAI_API_KEY')
     if not api_key:
-        print("❌ Set OPENAI_API_KEY environment variable")
+        log.error("❌ Set OPENAI_API_KEY environment variable")
         return
     
     filter = CommentFilter(api_key)

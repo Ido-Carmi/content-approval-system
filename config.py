@@ -3,25 +3,71 @@ Shared configuration loader for the confessions system.
 All modules should import from here instead of defining their own load_config.
 """
 import json
+import os
+import tempfile
 import threading
 from pathlib import Path
 
 CONFIG_FILE = Path("config.json")
-_config_lock = threading.Lock()
+
+# The one Graph API version for every Facebook/Instagram call. Facebook silently
+# upgrades expired versions to its oldest supported one (v24.0 as of Dec 2026).
+GRAPH_API_BASE = "https://graph.facebook.com/v24.0"
+_config_lock = threading.RLock()
+
+
+def _read() -> dict:
+    if CONFIG_FILE.exists():
+        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    return {}
+
+
+def _write(config: dict):
+    # Temp file + os.replace: a crash mid-write can never leave a truncated config.json.
+    fd, tmp = tempfile.mkstemp(dir=str(CONFIG_FILE.resolve().parent), prefix='.config.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(config, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        if CONFIG_FILE.exists():
+            os.chmod(tmp, CONFIG_FILE.stat().st_mode & 0o777)
+        os.replace(tmp, CONFIG_FILE)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
 
 def load_config() -> dict:
     """Load configuration from config.json"""
     with _config_lock:
-        if CONFIG_FILE.exists():
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
-        return {}
+        return _read()
+
 
 def save_config(config: dict):
-    """Save configuration to config.json"""
+    """Replace the whole config. Prefer update_config() — saving a dict loaded earlier
+    overwrites any key another thread changed in between."""
     with _config_lock:
-        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(config, f, indent=2, ensure_ascii=False)
+        _write(config)
+
+
+def update_config(fn=None, **values) -> dict:
+    """Atomically apply changes to the *current* config and save it.
+    Pass key=value pairs (None deletes the key) and/or fn(config) that mutates it in place.
+    Returns the saved config."""
+    with _config_lock:
+        config = _read()
+        for k, v in values.items():
+            if v is None:
+                config.pop(k, None)
+            else:
+                config[k] = v
+        if fn:
+            fn(config)
+        _write(config)
+        return config
 
 
 def comments_filter_ready(config=None) -> bool:

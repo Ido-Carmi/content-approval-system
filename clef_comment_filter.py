@@ -33,6 +33,9 @@ API call per comment rather than batching many comments into one call.
 from typing import Dict, List, Optional
 
 import requests
+import logging
+
+log = logging.getLogger(__name__)
 
 # Shared context prepended to every question — Clef scores each question with
 # no memory of the others, so each one needs this independently. The actual
@@ -130,7 +133,7 @@ class ClefCommentFilter:
             try:
                 examples_by_category = self.db.get_ai_examples_for_learning()
             except Exception as e:
-                print(f"   [clef] couldn't load curated examples, using bare "
+                log.info(f"   [clef] couldn't load curated examples, using bare "
                       f"instructions: {e}")
 
         all_base = {**CATEGORY_QUESTIONS, **SPAM_SUBQUESTIONS}
@@ -207,7 +210,7 @@ class ClefCommentFilter:
                 for cat in questions:
                     prob = self._extract_probability(answers.get(cat))
                     if prob is None:
-                        print(f"   [clef] ⚠️ unrecognized '{cat}' answer shape for "
+                        log.warning(f"   [clef] ⚠️ unrecognized '{cat}' answer shape for "
                               f"comment {comment_id}, treating as 0: {answers.get(cat)!r}")
                         prob = 0.0
                     raw_scores[cat] = prob
@@ -235,7 +238,7 @@ class ClefCommentFilter:
                     'confidence': confidence,
                 })
             except Exception as e:
-                print(f"   [clef] ❌ error scoring comment {comment_id}: {e}")
+                log.error(f"   [clef] ❌ error scoring comment {comment_id}: {e}")
                 results.append({
                     'comment_id': comment_id,
                     'should_hide': False,
@@ -251,5 +254,5 @@ class ClefCommentFilter:
             self._run("test", self._build_questions())
             return True
         except Exception as e:
-            print(f"[clef] ❌ connection test failed: {e}")
+            log.error(f"[clef] ❌ connection test failed: {e}")
             return False

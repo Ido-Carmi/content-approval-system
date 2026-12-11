@@ -6,12 +6,14 @@ import json
 import schedule
 import threading
 import time
-import traceback
 import pytz
 from datetime import datetime, timedelta
 
-from config import load_config, save_config, comments_filter_ready
+from config import load_config, update_config, comments_filter_ready, GRAPH_API_BASE
 import extensions
+import logging
+
+log = logging.getLogger(__name__)
 
 # Reference to the scheduler thread — kept here so the watchdog can restart it
 _scheduler_thread = None
@@ -24,9 +26,9 @@ _scheduler_thread = None
 def midnight_sync_job():
     """Run at midnight Israel time: sheets sync → window update → token check → cleanup → notifications."""
     try:
-        print("\n" + "=" * 80)
-        print(f"🌙 MIDNIGHT SYNC STARTED: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print("=" * 80)
+        log.info("" + "=" * 80)
+        log.info(f"🌙 MIDNIGHT SYNC STARTED: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        log.debug("=" * 80)
 
         import os
         os.makedirs('logs', exist_ok=True)
@@ -44,9 +46,9 @@ def midnight_sync_job():
                         dt = datetime.strptime(read_from_date, '%Y-%m-%d')
                         last_timestamp = dt.strftime('%d/%m/%Y 00:00:00')
                     except Exception as e:
-                        print(f"⚠️  Date parse error for '{read_from_date}': {e}")
+                        log.error(f"⚠️  Date parse error for '{read_from_date}': {e}")
 
-                print(f"📊 Syncing from Google Sheets (from: {last_timestamp or 'ALL'})...")
+                log.info(f"📊 Syncing from Google Sheets (from: {last_timestamp or 'ALL'})...")
                 new_entries = extensions.sheets_handler.fetch_new_entries(last_timestamp)
 
                 added = 0
@@ -54,17 +56,16 @@ def midnight_sync_job():
                     if extensions.db.add_entry(entry['timestamp'], entry['text']):
                         added += 1
 
-                print(f"✅ Synced {added} new entries from Google Sheets")
+                log.info(f"✅ Synced {added} new entries from Google Sheets")
 
                 israel_tz = pytz.timezone('Asia/Jerusalem')
-                config['last_sync'] = datetime.now(israel_tz).strftime('%Y-%m-%d %H:%M:%S')
-                save_config(config)
+                update_config(last_sync=datetime.now(israel_tz).strftime('%Y-%m-%d %H:%M:%S'))
 
             except Exception as e:
-                print(f"❌ Sheets sync error: {e}")
-                traceback.print_exc()
+                log.error(f"❌ Sheets sync error: {e}")
+                log.error("traceback", exc_info=True)
         else:
-            print("⚠️ Sheets handler not initialized")
+            log.warning("⚠️ Sheets handler not initialized")
 
         # 2. Update dynamic posting windows based on current queue size.
         # Always recalculate: posts published throughout the day reduce the count
@@ -74,73 +75,85 @@ def midnight_sync_job():
         # new windows so the whole queue runs at the correct cadence.
         if extensions.scheduler:
             try:
-                print("📊 Recalculating posting windows for new day...")
+                log.info("📊 Recalculating posting windows for new day...")
                 windows_changed = extensions.scheduler.update_dynamic_windows()
                 if windows_changed:
-                    print("📅 Windows changed — redistributing scheduled posts...")
+                    log.info("📅 Windows changed — redistributing scheduled posts...")
                     try:
                         moved = extensions.scheduler.reschedule_all_to_new_windows()
-                        print(f"✅ Midnight reschedule: {moved} desired slot(s) updated — reconciler will push to FB")
+                        log.info(f"✅ Midnight reschedule: {moved} desired slot(s) updated — reconciler will push to FB")
                         if moved:
                             from reconciler import signal_reconciler
                             signal_reconciler()
                     except Exception as e:
-                        print(f"❌ Midnight reschedule error: {e}")
+                        log.error(f"❌ Midnight reschedule error: {e}")
                 else:
-                    print("✅ Windows unchanged — no reschedule needed")
+                    log.info("✅ Windows unchanged — no reschedule needed")
             except Exception as e:
-                print(f"❌ Dynamic windows update error: {e}")
+                log.error(f"❌ Dynamic windows update error: {e}")
 
         # 3. Facebook token health check
         try:
             check_facebook_token_health()
         except Exception as e:
-            print(f"❌ Token health check error: {e}")
+            log.error(f"❌ Token health check error: {e}")
 
         # 4. Cleanup old entries
         try:
-            print("🧹 Cleaning up old database entries...")
+            log.info("🧹 Cleaning up old database entries...")
             deleted = extensions.db.cleanup_old_entries()
-            print(f"✅ Cleaned up {deleted} old entries")
+            log.info(f"✅ Cleaned up {deleted} old entries")
         except Exception as e:
-            print(f"❌ Cleanup error: {e}")
+            log.error(f"❌ Cleanup error: {e}")
 
         # 4b. Cleanup old post_tracking entries (>30 days inactive)
         try:
             extensions.db.cleanup_old_post_tracking(days=30)
         except Exception as e:
-            print(f"❌ post_tracking cleanup error: {e}")
+            log.error(f"❌ post_tracking cleanup error: {e}")
 
         # 5. Check and send notifications
         try:
-            print("📧 Checking notifications...")
+            log.info("📧 Checking notifications...")
             check_and_send_notifications()
         except Exception as e:
-            print(f"❌ Notification error: {e}")
+            log.error(f"❌ Notification error: {e}")
+
+        # 5b. Post performance history (statistics page)
+        sync_post_history_job()
 
         # 6. Nightly comment scan (48h lookback — catches anything webhooks missed)
         try:
             config = load_config()
             if config.get('comments_filter_enabled') and config.get('facebook_access_token') and comments_filter_ready(config):
-                print("🔍 Nightly comment scan (48h safety net)...")
+                log.info("🔍 Nightly comment scan (48h safety net)...")
                 from comments_scanner import create_hourly_job
                 job = create_hourly_job(extensions.db, config)
                 job()
-                config = load_config()
                 israel_tz = pytz.timezone('Asia/Jerusalem')
-                config['last_comment_scan'] = datetime.now(israel_tz).strftime('%Y-%m-%d %H:%M:%S')
-                save_config(config)
-                print("✅ Nightly comment scan complete")
+                update_config(last_comment_scan=datetime.now(israel_tz).strftime('%Y-%m-%d %H:%M:%S'))
+                log.info("✅ Nightly comment scan complete")
         except Exception as e:
-            print(f"❌ Nightly comment scan error: {e}")
+            log.error(f"❌ Nightly comment scan error: {e}")
 
-        print("=" * 80)
-        print(f"✅ MIDNIGHT SYNC COMPLETE: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print("=" * 80)
+        log.debug("=" * 80)
+        log.info(f"✅ MIDNIGHT SYNC COMPLETE: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        log.debug("=" * 80)
 
     except Exception as e:
-        print(f"❌ MIDNIGHT SYNC ERROR: {e}")
-        traceback.print_exc()
+        log.error(f"❌ MIDNIGHT SYNC ERROR: {e}")
+        log.error("traceback", exc_info=True)
+
+
+def sync_post_history_job():
+    """Refresh engagement for recent posts (backfills everything on the first run)."""
+    if not extensions.facebook_handler:
+        return
+    try:
+        from post_analytics import sync_post_history
+        sync_post_history(extensions.db, extensions.facebook_handler)
+    except Exception:
+        log.exception("post history sync failed")
 
 
 # ============================================================================
@@ -160,7 +173,7 @@ def check_facebook_token_health():
     config = load_config()
     token = config.get('facebook_access_token')
     if not token:
-        print("⚠️  No Facebook token to check")
+        log.warning("⚠️  No Facebook token to check")
         return
 
     app_id = '1429459498652769'
@@ -171,7 +184,7 @@ def check_facebook_token_health():
             # Full check via Graph API debug_token
             app_access_token = f"{app_id}|{app_secret}"
             url = (
-                f"https://graph.facebook.com/debug_token"
+                f"{GRAPH_API_BASE}/debug_token"
                 f"?input_token={urllib.parse.quote(token)}"
                 f"&access_token={urllib.parse.quote(app_access_token)}"
             )
@@ -185,28 +198,28 @@ def check_facebook_token_health():
 
             if not is_valid:
                 error = token_data.get('error', {})
-                print(f"🚨 Facebook token INVALID: {error.get('message', 'Unknown')}")
+                log.error(f"🚨 Facebook token INVALID: {error.get('message', 'Unknown')}")
                 _send_token_alert(config, expired=True)
                 return
 
             if expires_at and expires_at > 0:
                 expires_dt = datetime.fromtimestamp(expires_at)
                 days_left = (expires_dt - datetime.now()).days
-                print(f"✅ Facebook token valid — expires {expires_dt.strftime('%Y-%m-%d')} ({days_left} days)")
+                log.info(f"✅ Facebook token valid — expires {expires_dt.strftime('%Y-%m-%d')} ({days_left} days)")
                 if days_left <= 7:
                     _send_token_alert(config, expired=False, days_left=days_left, expires_dt=expires_dt)
             else:
-                print("✅ Facebook token valid (never expires)")
+                log.info("✅ Facebook token valid (never expires)")
 
         else:
             # Simple validity check — no expiry info without app secret
-            url = f"https://graph.facebook.com/v18.0/me?access_token={urllib.parse.quote(token)}"
+            url = f"{GRAPH_API_BASE}/me?access_token={urllib.parse.quote(token)}"
             try:
                 with urllib.request.urlopen(urllib.request.Request(url), timeout=10) as resp:
                     body = json.loads(resp.read())
                 if 'error' in body:
                     msg = body['error'].get('message', '')
-                    print(f"🚨 Facebook token invalid! {msg}")
+                    log.error(f"🚨 Facebook token invalid! {msg}")
                     _send_token_alert(config, expired=True)
                 else:
                     # Check estimated expiry from save date (FB long-lived tokens last ~60 days)
@@ -217,24 +230,24 @@ def check_facebook_token_health():
                             expires_dt = saved_dt + timedelta(days=60)
                             days_left  = (expires_dt - datetime.now()).days
                             if days_left <= 0:
-                                print(f"🚨 Facebook token likely expired (saved {saved_at}, ~60-day limit)")
+                                log.error(f"🚨 Facebook token likely expired (saved {saved_at}, ~60-day limit)")
                                 _send_token_alert(config, expired=True)
                             elif days_left <= 7:
-                                print(f"⚠️  Facebook token expires in ~{days_left} day(s) (estimated from save date)")
+                                log.warning(f"⚠️  Facebook token expires in ~{days_left} day(s) (estimated from save date)")
                                 _send_token_alert(config, expired=False, days_left=days_left, expires_dt=expires_dt)
                             else:
-                                print(f"✅ Facebook token valid — estimated expiry {expires_dt.strftime('%Y-%m-%d')} (~{days_left} days)")
+                                log.info(f"✅ Facebook token valid — estimated expiry {expires_dt.strftime('%Y-%m-%d')} (~{days_left} days)")
                         except ValueError:
-                            print("✅ Facebook token valid (add App Secret in settings for exact expiry)")
+                            log.info("✅ Facebook token valid (add App Secret in settings for exact expiry)")
                     else:
-                        print("✅ Facebook token valid (save token in settings to track expiry)")
+                        log.info("✅ Facebook token valid (save token in settings to track expiry)")
             except urllib.error.HTTPError as e:
                 if e.code in (400, 401, 403):
-                    print(f"🚨 Facebook token invalid! HTTP {e.code}")
+                    log.error(f"🚨 Facebook token invalid! HTTP {e.code}")
                     _send_token_alert(config, expired=True)
 
     except Exception as e:
-        print(f"❌ Token health check error: {e}")
+        log.error(f"❌ Token health check error: {e}")
 
 
 def _send_token_alert(config, expired, days_left=None, expires_dt=None):
@@ -272,10 +285,9 @@ def _send_token_alert(config, expired, days_left=None, expires_dt=None):
 
     # Record cooldown so _notification_on_cooldown suppresses repeats for 24 h
     try:
-        config['token_alert'] = datetime.now().isoformat()
-        save_config(config)
+        update_config(token_alert=datetime.now().isoformat())
     except Exception as e:
-        print(f"⚠️  Could not save token alert cooldown: {e}")
+        log.warning(f"⚠️  Could not save token alert cooldown: {e}")
 
 
 # ============================================================================
@@ -305,16 +317,16 @@ def check_and_send_notifications():
     config = load_config()
 
     if not config.get('notifications_enabled', False):
-        print("⚠️ Notifications disabled in settings")
+        log.warning("⚠️ Notifications disabled in settings")
         return
 
     notification_emails = config.get('notification_emails', [])
     if not notification_emails:
-        print("⚠️ No notification emails configured")
+        log.warning("⚠️ No notification emails configured")
         return
 
     israel_tz = pytz.timezone('Asia/Jerusalem')
-    config_dirty = False
+    changes = {}   # applied atomically at the end; None removes a key
 
     # Check 1: Too many pending entries
     pending_count = len(extensions.db.get_pending_entries())
@@ -322,9 +334,9 @@ def check_and_send_notifications():
 
     if pending_count >= threshold:
         if _notification_on_cooldown(config, 'pending_notification_last_sent'):
-            print(f"⏸️  Pending notification skipped (cooldown active, {pending_count}/{threshold})")
+            log.info(f"⏸️  Pending notification skipped (cooldown active, {pending_count}/{threshold})")
         else:
-            print(f"📧 Sending notification: {pending_count} pending entries (threshold: {threshold})")
+            log.info(f"📧 Sending notification: {pending_count} pending entries (threshold: {threshold})")
             subject = f"⚠️ {pending_count} ערכים ממתינים לבדיקה"
             body = f"""שלום,
 
@@ -338,13 +350,11 @@ def check_and_send_notifications():
 מערכת ניהול התוכן
 """
             send_notification_email(subject, body, notification_emails)
-            config['pending_notification_last_sent'] = datetime.now(israel_tz).isoformat()
-            config_dirty = True
+            changes['pending_notification_last_sent'] = datetime.now(israel_tz).isoformat()
     else:
-        print(f"✅ Pending entries OK: {pending_count}/{threshold}")
+        log.info(f"✅ Pending entries OK: {pending_count}/{threshold}")
         if config.get('pending_notification_last_sent'):
-            config.pop('pending_notification_last_sent', None)
-            config_dirty = True
+            changes['pending_notification_last_sent'] = None
 
     # Check 2: Queue running out — last scheduled post is within 24 hours
     # (Checking the *last* post time is robust: it doesn't fire false positives
@@ -366,9 +376,9 @@ def check_and_send_notifications():
 
             if hours_until_empty < 24:
                 if _notification_on_cooldown(config, 'queue_notification_last_sent'):
-                    print(f"⏸️  Queue notification skipped (cooldown active, last post: {last_post_str})")
+                    log.info(f"⏸️  Queue notification skipped (cooldown active, last post: {last_post_str})")
                 else:
-                    print(f"📧 Sending notification: Queue runs out in {hours_until_empty:.1f} hours (last post: {last_post_str})")
+                    log.info(f"📧 Sending notification: Queue runs out in {hours_until_empty:.1f} hours (last post: {last_post_str})")
                     subject = "⏰ התור לפרסום מסתיים בעוד פחות מ-24 שעות"
                     body = f"""שלום,
 
@@ -384,20 +394,18 @@ def check_and_send_notifications():
 מערכת ניהול התוכן
 """
                     send_notification_email(subject, body, notification_emails)
-                    config['queue_notification_last_sent'] = datetime.now(israel_tz).isoformat()
-                    config_dirty = True
+                    changes['queue_notification_last_sent'] = datetime.now(israel_tz).isoformat()
             else:
-                print(f"✅ Queue OK: {len(scheduled_times)} posts, last at {last_post_str} (in {hours_until_empty:.1f}h)")
+                log.info(f"✅ Queue OK: {len(scheduled_times)} posts, last at {last_post_str} (in {hours_until_empty:.1f}h)")
                 if config.get('queue_notification_last_sent'):
-                    config.pop('queue_notification_last_sent', None)
-                    config_dirty = True
+                    changes['queue_notification_last_sent'] = None
         except Exception as e:
-            print(f"❌ Error checking queue: {e}")
+            log.error(f"❌ Error checking queue: {e}")
     else:
-        print("⚠️ Scheduler not initialized")
+        log.warning("⚠️ Scheduler not initialized")
 
-    if config_dirty:
-        save_config(config)
+    if changes:
+        update_config(**changes)
 
 
 def send_notification_email(subject, body, recipients):
@@ -407,7 +415,7 @@ def send_notification_email(subject, body, recipients):
     from_email = config.get('resend_from_email')
 
     if not api_key or not from_email:
-        print("❌ Resend not configured (missing api_key or from_email)")
+        log.error("❌ Resend not configured (missing api_key or from_email)")
         return
 
     try:
@@ -419,10 +427,10 @@ def send_notification_email(subject, body, recipients):
             "subject": subject,
             "html": body,
         })
-        print(f"✅ Email sent via Resend to: {', '.join(recipients)} (id: {result.get('id', '?')})")
+        log.info(f"✅ Email sent via Resend to: {', '.join(recipients)} (id: {result.get('id', '?')})")
     except Exception as e:
-        print(f"❌ Resend email error: {e}")
-        traceback.print_exc()
+        log.error(f"❌ Resend email error: {e}")
+        log.error("traceback", exc_info=True)
 
 
 def check_comment_notification():
@@ -443,7 +451,7 @@ def check_comment_notification():
             return
 
         app_url = config.get('app_url', '')
-        changed = False
+        changes = {}
 
         # --- Threshold 1: flagged comments only ---
         flagged_threshold = config.get('comment_flagged_notification_threshold', 0)
@@ -466,14 +474,12 @@ def check_comment_notification():
 </body>
 </html>"""
                     send_notification_email(subject, body, emails)
-                    config['comment_flagged_notification_sent'] = True
-                    changed = True
-                    print(f"📧 Flagged comment notification sent ({flagged_count} >= {flagged_threshold})")
+                    changes['comment_flagged_notification_sent'] = True
+                    log.info(f"📧 Flagged comment notification sent ({flagged_count} >= {flagged_threshold})")
             else:
                 if config.get('comment_flagged_notification_sent', False):
-                    config['comment_flagged_notification_sent'] = False
-                    changed = True
-                    print(f"✅ Flagged count ({flagged_count}) below threshold ({flagged_threshold}), notification reset")
+                    changes['comment_flagged_notification_sent'] = False
+                    log.info(f"✅ Flagged count ({flagged_count}) below threshold ({flagged_threshold}), notification reset")
 
         # --- Threshold 2: all undismissed comments ---
         total_threshold = config.get('comment_notification_threshold', 0)
@@ -496,20 +502,18 @@ def check_comment_notification():
 </body>
 </html>"""
                     send_notification_email(subject, body, emails)
-                    config['comment_notification_sent'] = True
-                    changed = True
-                    print(f"📧 Total comment notification sent ({total_count} >= {total_threshold})")
+                    changes['comment_notification_sent'] = True
+                    log.info(f"📧 Total comment notification sent ({total_count} >= {total_threshold})")
             else:
                 if config.get('comment_notification_sent', False):
-                    config['comment_notification_sent'] = False
-                    changed = True
-                    print(f"✅ Total count ({total_count}) below threshold ({total_threshold}), notification reset")
+                    changes['comment_notification_sent'] = False
+                    log.info(f"✅ Total count ({total_count}) below threshold ({total_threshold}), notification reset")
 
-        if changed:
-            save_config(config)
+        if changes:
+            update_config(**changes)
 
     except Exception as e:
-        print(f"❌ Comment notification check error: {e}")
+        log.error(f"❌ Comment notification check error: {e}")
 
 
 # ============================================================================
@@ -522,31 +526,29 @@ def comments_scan_job():
         config = load_config()
 
         if not config.get('comments_filter_enabled', False):
-            print("ℹ️  Comments filter disabled in settings")
+            log.info("ℹ️  Comments filter disabled in settings")
             return
 
         if not comments_filter_ready(config) or not config.get('facebook_access_token'):
-            print("⚠️  Missing API keys for comments filter")
+            log.warning("⚠️  Missing API keys for comments filter")
             return
 
-        print(f"\n{'='*60}\n🔍 Starting comments scan\n{'='*60}")
+        log.info(f"{'='*60}\n🔍 Starting comments scan\n{'='*60}")
 
         from comments_scanner import create_hourly_job
         job = create_hourly_job(extensions.db, config)
         job()
 
-        config = load_config()
         israel_tz = pytz.timezone('Asia/Jerusalem')
-        config['last_comment_scan'] = datetime.now(israel_tz).strftime('%Y-%m-%d %H:%M:%S')
-        save_config(config)
+        update_config(last_comment_scan=datetime.now(israel_tz).strftime('%Y-%m-%d %H:%M:%S'))
 
         check_comment_notification()
 
     except ImportError as e:
-        print(f"⚠️  Comments scanner not available: {e}")
+        log.warning(f"⚠️  Comments scanner not available: {e}")
     except Exception as e:
-        print(f"❌ Comments scan error: {e}")
-        traceback.print_exc()
+        log.error(f"❌ Comments scan error: {e}")
+        log.error("traceback", exc_info=True)
 
 
 def auto_comment_job():
@@ -557,11 +559,11 @@ def auto_comment_job():
             return
 
         config = load_config()
-        config_dirty = False
+        index_updates = {}
 
         pending = extensions.db.get_pending_auto_comments()
         if pending:
-            print(f"\n💬 Auto-comment job: {len(pending)} post(s) to comment on")
+            log.info(f"💬 Auto-comment job: {len(pending)} post(s) to comment on")
         for entry in pending:
             fb_id        = entry.get('facebook_post_id')
             should_mask  = int(entry.get('should_comment', 0))
@@ -602,23 +604,23 @@ def auto_comment_job():
                     # Advance rotation index only when there are multiple texts (not slot 5)
                     if slot != 5 and len(group) > 1:
                         config[f'auto_comment_group_{slot}_index'] = (idx + 1) % len(group)
-                        config_dirty = True
+                        index_updates[f'auto_comment_group_{slot}_index'] = (idx + 1) % len(group)
 
-                    print(f"   ✓ #{entry.get('post_number')} slot {slot} posted (text {idx + 1}/{len(group)})")
+                    log.info(f"   ✓ #{entry.get('post_number')} slot {slot} posted (text {idx + 1}/{len(group)})")
                 except Exception as e:
                     err_str = str(e)
-                    print(f"   ✗ #{entry.get('post_number')} slot {slot} failed: {err_str}")
+                    log.error(f"   ✗ #{entry.get('post_number')} slot {slot} failed: {err_str}")
                     if '"code":190' in err_str or 'OAuthException' in err_str or 'Cannot parse access token' in err_str:
                         if not _notification_on_cooldown(config, 'token_alert'):
-                            print("🚨 Token invalid — sending alert")
+                            log.error("🚨 Token invalid — sending alert")
                             _send_token_alert(config, expired=True)
                     elif 'does not exist' in err_str or '"error_subcode":33' in err_str or '"code":100' in err_str:
                         # Post was deleted/published — mark slot done so we stop retrying
                         extensions.db.mark_comment_posted(entry['id'], slot_bit)
-                        print(f"   ⚠️  Post no longer exists — marking slot {slot} as done")
+                        log.warning(f"   ⚠️  Post no longer exists — marking slot {slot} as done")
 
-        if config_dirty:
-            save_config(config)
+        if index_updates:
+            update_config(**index_updates)
 
         # ── Reference-link comments ───────────────────────────────────────────
         # If a post replies to an older confession (e.g. "לכותב וידוי 15499"),
@@ -626,7 +628,7 @@ def auto_comment_job():
         _post_reference_link_comments(config)
 
     except Exception as e:
-        print(f"❌ Auto-comment job error: {e}")
+        log.error(f"❌ Auto-comment job error: {e}")
 
 
 def _fb_post_url(page_id: str, fb_post_id: str) -> str:
@@ -647,7 +649,7 @@ def _post_reference_link_comments(config: dict):
     posts = extensions.db.get_posts_needing_ref_comment()
     if not posts:
         return
-    print(f"🔗 Reference-link check: {len(posts)} post(s)")
+    log.info(f"🔗 Reference-link check: {len(posts)} post(s)")
     for post in posts:
         try:
             refs = extract_referenced_numbers(
@@ -669,12 +671,12 @@ def _post_reference_link_comments(config: dict):
                     lines = "\n".join(f"#{n}: {u}" for n, u in found)
                     comment = f"הוידויים שאליהם מתייחס הפוסט:\n{lines}"
                 extensions.facebook_handler.post_comment(post['facebook_post_id'], comment)
-                print(f"   🔗 #{post['post_number']} → linked {[n for n,_ in found]}")
+                log.info(f"   🔗 #{post['post_number']} → linked {[n for n,_ in found]}")
             # Mark handled whether or not a link was posted (don't re-check forever).
             extensions.db.mark_ref_comment_posted(post['id'])
         except Exception as e:
             err = str(e)
-            print(f"   ✗ ref-link for #{post.get('post_number')} failed: {err[:120]}")
+            log.error(f"   ✗ ref-link for #{post.get('post_number')} failed: {err[:120]}")
             # Post gone / permission error → give up; otherwise leave for a retry.
             if 'does not exist' in err or '"code":100' in err or '"error_subcode":33' in err:
                 extensions.db.mark_ref_comment_posted(post['id'])
@@ -685,12 +687,12 @@ def cleanup_old_comments_job():
     try:
         config = load_config()
         days = config.get('comment_retention_days', 7)
-        print(f"\n{'='*60}\n🧹 Cleaning up old comments (>{days} days)\n{'='*60}")
+        log.info(f"{'='*60}\n🧹 Cleaning up old comments (>{days} days)\n{'='*60}")
         deleted = extensions.db.cleanup_old_comments(days=days)
-        print(f"{'✅' if deleted > 0 else 'ℹ️ '} Cleaned up {deleted} old comments")
+        log.info(f"{'✅' if deleted > 0 else 'ℹ️ '} Cleaned up {deleted} old comments")
     except Exception as e:
-        print(f"❌ Cleanup error: {e}")
-        traceback.print_exc()
+        log.error(f"❌ Cleanup error: {e}")
+        log.error("traceback", exc_info=True)
 
 
 # ============================================================================
@@ -699,19 +701,19 @@ def cleanup_old_comments_job():
 
 def run_scheduler():
     """Background thread: runs pending scheduled jobs every minute."""
-    print("🔄 Scheduler thread started")
+    log.info("🔄 Scheduler thread started")
     while True:
         try:
             if datetime.now().minute == 0:
                 jobs = schedule.get_jobs()
-                print(f"\n⏰ [{datetime.now().strftime('%H:%M')}] Scheduler: {len(jobs)} jobs pending")
+                log.info(f"⏰ [{datetime.now().strftime('%H:%M')}] Scheduler: {len(jobs)} jobs pending")
                 for job in jobs:
-                    print(f"   - {job}")
+                    log.info(f"   - {job}")
             schedule.run_pending()
             time.sleep(60)
         except Exception as e:
-            print(f"❌ Scheduler error: {e}")
-            traceback.print_exc()
+            log.error(f"❌ Scheduler error: {e}")
+            log.error("traceback", exc_info=True)
             time.sleep(60)
 
 
@@ -722,10 +724,10 @@ def _watchdog():
     while True:
         try:
             if _scheduler_thread and not _scheduler_thread.is_alive():
-                print("🚨 WATCHDOG: Scheduler thread died — restarting...")
+                log.error("🚨 WATCHDOG: Scheduler thread died — restarting...")
                 _scheduler_thread = threading.Thread(target=run_scheduler, daemon=True)
                 _scheduler_thread.start()
-                print("✅ WATCHDOG: Scheduler thread restarted")
+                log.info("✅ WATCHDOG: Scheduler thread restarted")
                 try:
                     config = load_config()
                     if config.get('notifications_enabled') and config.get('notification_emails'):
@@ -737,7 +739,7 @@ def _watchdog():
                 except Exception:
                     pass
         except Exception as e:
-            print(f"❌ Watchdog error: {e}")
+            log.error(f"❌ Watchdog error: {e}")
         time.sleep(120)
 
 
@@ -788,21 +790,25 @@ def _publish_instagram_entry(entry: dict, config: dict, now) -> dict:
                 fb_text = p[1].strip() if len(p) > 1 else fb_text
             if len(fb_text) > len(clean_text):
                 clean_text = fb_text
-    print(f"[ig-job]   text for {label}: {len(clean_text)} chars")
+    log.info(f"[ig-job]   text for {label}: {len(clean_text)} chars")
 
     from image_generator import (generate_confession_slides, slides_to_bytes,
                                   pick_weighted_palette, PALETTES)
     watermark = config.get('instagram_watermark', 'וידויים צבאיים')
 
     # Pick an IDF branch palette, weighted so the more-used ones come up less often.
-    cfg      = load_config()
-    usage    = dict(cfg.get('instagram_palette_usage', {}) or {})
-    pal_name = pick_weighted_palette(usage)
-    usage[pal_name] = int(usage.get(pal_name, 0)) + 1
-    cfg['instagram_palette_usage'] = usage
-    save_config(cfg)
+    picked = {}
+
+    def _bump_palette(cfg):
+        usage = dict(cfg.get('instagram_palette_usage', {}) or {})
+        picked['name'] = pick_weighted_palette(usage)
+        usage[picked['name']] = int(usage.get(picked['name'], 0)) + 1
+        cfg['instagram_palette_usage'] = usage
+
+    usage    = update_config(_bump_palette)['instagram_palette_usage']
+    pal_name = picked['name']
     config['instagram_palette_usage'] = usage   # so later posts in this run see it
-    print(f"[ig-job]   {label}: palette '{pal_name}' (usage now {usage})")
+    log.info(f"[ig-job]   {label}: palette '{pal_name}' (usage now {usage})")
 
     slides       = generate_confession_slides(text=clean_text,
                                               post_number=post_number,
@@ -810,7 +816,7 @@ def _publish_instagram_entry(entry: dict, config: dict, now) -> dict:
                                               palette=PALETTES[pal_name],
                                               header=label)
     images_bytes = slides_to_bytes(slides)
-    print(f"[ig-job]   {label}: {len(slides)} slide(s)")
+    log.info(f"[ig-job]   {label}: {len(slides)} slide(s)")
 
     hashtags = config.get('instagram_hashtags', '').strip()
     caption  = label
@@ -822,22 +828,18 @@ def _publish_instagram_entry(entry: dict, config: dict, now) -> dict:
         images_bytes=images_bytes, caption=caption, base_public_id=public_id)
 
     extensions.db.set_ig_status(entry['id'], 'posted')
-    print(f"[ig-job]   ✅ #{post_number} published → {result['ig_post_id']}")
+    log.info(f"[ig-job]   ✅ #{post_number} published → {result['ig_post_id']}")
 
-    cfg = load_config()
-    cfg.pop('instagram_failure_count', None)
-    cfg['instagram_last_post'] = now.strftime('%d/%m/%Y %H:%M')
-    save_config(cfg)
+    update_config(instagram_failure_count=None, instagram_last_post=now.strftime('%d/%m/%Y %H:%M'))
     return result
 
 
 def _ig_failure_alert(config: dict, exc: Exception):
     """Increment failure counter and email at most once / 24h after 3 failures."""
     try:
-        cfg   = load_config()
-        count = cfg.get('instagram_failure_count', 0) + 1
-        cfg['instagram_failure_count'] = count
-        save_config(cfg)
+        cfg   = update_config(lambda c: c.__setitem__('instagram_failure_count',
+                                                        c.get('instagram_failure_count', 0) + 1))
+        count = cfg['instagram_failure_count']
         if (count >= 3 and cfg.get('notifications_enabled')
                 and cfg.get('notification_emails')
                 and not _notification_on_cooldown(cfg, 'instagram_alert_last')):
@@ -850,9 +852,7 @@ def _ig_failure_alert(config: dict, exc: Exception):
                 f"</body></html>",
                 cfg['notification_emails'],
             )
-            cfg = load_config()
-            cfg['instagram_alert_last'] = datetime.now().isoformat()
-            save_config(cfg)
+            update_config(instagram_alert_last=datetime.now().isoformat())
     except Exception:
         pass
 
@@ -864,14 +864,14 @@ def instagram_watch_job():
         Instagram schedule, assigning the next free slot from the IG dynamic tiers.
       • post older than instagram_watch_days without crossing → drop from watch.
     """
-    print(f"\n{'='*60}\n📸 INSTAGRAM WATCH JOB\n{'='*60}")
+    log.info(f"{'='*60}\n📸 INSTAGRAM WATCH JOB\n{'='*60}")
     try:
         config = load_config()
         if not config.get('instagram_enabled', False):
             return
         fb = extensions.facebook_handler
         if not fb:
-            print("[ig-watch] facebook_handler not ready — skipping")
+            log.warning("[ig-watch] facebook_handler not ready — skipping")
             return
 
         israel_tz  = pytz.timezone('Asia/Jerusalem')
@@ -883,10 +883,10 @@ def instagram_watch_job():
         cutoff = (now - timedelta(days=watch_days)).isoformat()
         seeded = extensions.db.seed_ig_watch(cutoff)
         if seeded:
-            print(f"[ig-watch] seeded {seeded} past-week post(s) into watch list")
+            log.info(f"[ig-watch] seeded {seeded} past-week post(s) into watch list")
 
         watching = extensions.db.get_ig_watching_all()
-        print(f"[ig-watch] {len(watching)} row(s) watched, threshold={threshold}, window={watch_days}d")
+        log.info(f"[ig-watch] {len(watching)} row(s) watched, threshold={threshold}, window={watch_days}d")
 
         # 1) Refresh engagement for every row (reactions + comments from Facebook)
         for w in watching:
@@ -915,7 +915,7 @@ def instagram_watch_job():
                 slot  = extensions.scheduler.get_next_available_ig_slot(taken)
                 extensions.db.set_ig_scheduled(w['id'], slot.isoformat())
                 scheduled += 1
-                print(f"[ig-watch] #{w['post_number']} crossed {threshold} ({total}) "
+                log.info(f"[ig-watch] #{w['post_number']} crossed {threshold} ({total}) "
                       f"→ scheduled {slot.strftime('%Y-%m-%d %H:%M')}")
                 continue
 
@@ -925,17 +925,17 @@ def instagram_watch_job():
                 if age_days > watch_days:
                     extensions.db.set_ig_status(w['id'], 'dropped')
                     dropped += 1
-                    print(f"[ig-watch] #{w['post_number']} aged out ({age_days:.1f}d, "
+                    log.info(f"[ig-watch] #{w['post_number']} aged out ({age_days:.1f}d, "
                           f"engagement {total}) → dropped")
                     continue
             kept += 1
-            print(f"[ig-watch] #{w['post_number']}: engagement {total} (still watching)")
+            log.info(f"[ig-watch] #{w['post_number']}: engagement {total} (still watching)")
 
-        print(f"[ig-watch] done — scheduled={scheduled}, dropped={dropped}, watching={kept}")
+        log.info(f"[ig-watch] done — scheduled={scheduled}, dropped={dropped}, watching={kept}")
 
     except Exception as e:
-        print(f"❌ INSTAGRAM WATCH JOB FAILED: {e}")
-        traceback.print_exc()
+        log.error(f"❌ INSTAGRAM WATCH JOB FAILED: {e}")
+        log.error("traceback", exc_info=True)
 
 
 def instagram_publish_job(force_one: bool = False):
@@ -944,13 +944,13 @@ def instagram_publish_job(force_one: bool = False):
     Shabbat/holidays). force_one=True (manual test) publishes the earliest
     scheduled post immediately, ignoring slot time and Shabbat.
     """
-    print(f"\n{'='*60}\n📸 INSTAGRAM PUBLISH JOB (force_one={force_one})\n{'='*60}")
+    log.info(f"{'='*60}\n📸 INSTAGRAM PUBLISH JOB (force_one={force_one})\n{'='*60}")
     try:
         config = load_config()
         if not config.get('instagram_enabled', False) and not force_one:
             return
         if not extensions.instagram_handler:
-            print("[ig-publish] instagram_handler not initialised — check settings")
+            log.warning("[ig-publish] instagram_handler not initialised — check settings")
             return
 
         scheduler = extensions.scheduler
@@ -958,19 +958,19 @@ def instagram_publish_job(force_one: bool = False):
         now       = datetime.now(israel_tz)
 
         scheduled = extensions.db.get_ig_scheduled()
-        print(f"[ig-publish] {len(scheduled)} scheduled post(s)")
+        log.info(f"[ig-publish] {len(scheduled)} scheduled post(s)")
         if not scheduled:
             return
 
         if force_one:
             entry = scheduled[0]
-            print(f"[ig-publish] FORCE publishing #{entry['post_number']}")
+            log.info(f"[ig-publish] FORCE publishing #{entry['post_number']}")
             _publish_instagram_entry(entry, config, now)
-            print(f"{'='*60}\n✅ FORCE PUBLISH DONE\n{'='*60}")
+            log.info(f"{'='*60}\n✅ FORCE PUBLISH DONE\n{'='*60}")
             return
 
-        if scheduler and scheduler.should_skip_date(now.date()):
-            print(f"[ig-publish] today ({now.date()}) is Shabbat/holiday — deferring")
+        if scheduler and not scheduler.is_slot_allowed(now):
+            log.info(f"[ig-publish] {now:%Y-%m-%d %H:%M} is Shabbat/holiday — deferring")
             return
 
         published = 0
@@ -980,7 +980,7 @@ def instagram_publish_job(force_one: bool = False):
             if slot_dt is None:
                 continue
             if now < slot_dt.astimezone(israel_tz):
-                print(f"[ig-publish] #{entry['post_number']}: not due until "
+                log.info(f"[ig-publish] #{entry['post_number']}: not due until "
                       f"{slot_dt.astimezone(israel_tz).strftime('%Y-%m-%d %H:%M')}")
                 continue
 
@@ -988,7 +988,7 @@ def instagram_publish_job(force_one: bool = False):
             # Idempotency: if Instagram ALREADY has this post (a prior attempt created
             # it despite returning an error), don't publish again — just mark it posted.
             if extensions.instagram_handler.was_recently_posted(label):
-                print(f"[ig-publish] {label} already on Instagram — marking posted (no duplicate)")
+                log.info(f"[ig-publish] {label} already on Instagram — marking posted (no duplicate)")
                 extensions.db.set_ig_status(entry['id'], 'posted')
                 continue
 
@@ -998,7 +998,7 @@ def instagram_publish_job(force_one: bool = False):
                 published += 1
             except Exception as pub_exc:
                 err = str(pub_exc)
-                print(f"[ig-publish] ❌ #{entry['post_number']} attempt {attempt} failed: {err[:200]}")
+                log.error(f"[ig-publish] ❌ #{entry['post_number']} attempt {attempt} failed: {err[:200]}")
                 _ig_failure_alert(config, pub_exc)
 
                 # Rate limited (code 4 / 2207051): stop the whole run and back off.
@@ -1006,54 +1006,36 @@ def instagram_publish_job(force_one: bool = False):
                 # detect it if the post was actually created, preventing duplicates.
                 if ('request limit reached' in err or '"code": 4' in err
                         or '"code":4' in err or '2207051' in err):
-                    print(f"[ig-publish] ⚠️ rate-limited — stopping run; next run verifies "
+                    log.warning(f"[ig-publish] ⚠️ rate-limited — stopping run; next run verifies "
                           f"before any retry")
                     break
 
                 # Genuinely failing and not creating a post — give up after MAX_ATTEMPTS
                 # so it can't loop. Marked 'failed' (admin can re-queue from the page).
                 if attempt >= MAX_ATTEMPTS:
-                    print(f"[ig-publish] #{entry['post_number']} failed {attempt}x — marking 'failed'")
+                    log.error(f"[ig-publish] #{entry['post_number']} failed {attempt}x — marking 'failed'")
                     extensions.db.set_ig_status(entry['id'], 'failed')
                 else:
-                    traceback.print_exc()
+                    log.error("traceback", exc_info=True)
 
-        print(f"[ig-publish] done — published={published}")
+        log.info(f"[ig-publish] done — published={published}")
 
     except Exception as e:
-        print(f"❌ INSTAGRAM PUBLISH JOB FAILED: {e}")
-        traceback.print_exc()
+        log.error(f"❌ INSTAGRAM PUBLISH JOB FAILED: {e}")
+        log.error("traceback", exc_info=True)
         _ig_failure_alert(load_config(), e)
 
 
 def start_scheduler():
     """Set up scheduled jobs and start the scheduler + watchdog threads."""
     global _scheduler_thread
-    import logging
-
-    # Wire up Python logging so reconciler / queue_workers messages appear in journald
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s %(levelname)s %(name)s: %(message)s',
-        datefmt='%H:%M:%S',
-    )
 
     israel_tz = pytz.timezone('Asia/Jerusalem')
-    now_utc = datetime.now(pytz.utc)
-    now_israel = now_utc.astimezone(israel_tz)
-    server_now = datetime.now()
-    offset = (now_israel.hour - server_now.hour) % 24
 
-    print(f"🕐 Timezone info:")
-    print(f"   Server time: {server_now.strftime('%H:%M')}")
-    print(f"   Israel time: {now_israel.strftime('%H:%M')}")
-    print(f"   Offset: {offset} hours")
-
-    midnight_local = (24 - offset) % 24
-    schedule.every().day.at(f"{midnight_local:02d}:00").do(midnight_sync_job)
-
-    cleanup_local = (2 + 24 - offset) % 24
-    schedule.every().day.at(f"{cleanup_local:02d}:00").do(cleanup_old_comments_job)
+    # Times are given in Israel time directly, so they stay correct across DST changes
+    # (a server-offset computed once at startup drifted by an hour until the next restart).
+    schedule.every().day.at("00:00", "Asia/Jerusalem").do(midnight_sync_job)
+    schedule.every().day.at("02:00", "Asia/Jerusalem").do(cleanup_old_comments_job)
 
     schedule.every(6).hours.do(check_and_send_notifications)
     schedule.every(1).minutes.do(auto_comment_job)
@@ -1061,12 +1043,12 @@ def start_scheduler():
     # Instagram — hourly watch (engagement tracking → schedule) + publish (due slots).
     schedule.every().hour.do(instagram_watch_job)
     schedule.every().hour.do(instagram_publish_job)
-    print(f"   - Instagram watch + publish jobs every hour")
+    log.info(f"   - Instagram watch + publish jobs every hour")
 
     # ── Reconciler thread ────────────────────────────────────────────────────
     from reconciler import reconciler_loop
     threading.Thread(target=reconciler_loop, daemon=True, name="reconciler").start()
-    print("✅ Reconciler thread started")
+    log.info("✅ Reconciler thread started")
 
     # ── Comment action worker thread ─────────────────────────────────────────
     # Reload any jobs that were pending before last restart
@@ -1074,7 +1056,7 @@ def start_scheduler():
 
     from queue_workers import comment_worker_loop
     threading.Thread(target=comment_worker_loop, daemon=True, name="comment-worker").start()
-    print("✅ Comment worker thread started")
+    log.info("✅ Comment worker thread started")
 
     # Startup comment scan
     def startup_comment_scan():
@@ -1082,20 +1064,29 @@ def start_scheduler():
             config = load_config()
             if not config.get('comments_filter_enabled') or not config.get('facebook_access_token'):
                 return
-            print(f"📡 Startup scan: last 48 hours")
+            log.info(f"📡 Startup scan: last 48 hours")
             from comments_scanner import create_hourly_job
             job = create_hourly_job(extensions.db, config)
             job()
-            config = load_config()
-            config['last_comment_scan'] = datetime.now(israel_tz).strftime('%Y-%m-%d %H:%M:%S')
-            save_config(config)
-            print("✅ Startup comment scan completed")
+            update_config(last_comment_scan=datetime.now(israel_tz).strftime('%Y-%m-%d %H:%M:%S'))
+            log.info("✅ Startup comment scan completed")
         except Exception as e:
-            print(f"⚠️  Startup comment scan failed: {e}")
+            log.error(f"⚠️  Startup comment scan failed: {e}")
 
     def delayed_startup():
         time.sleep(5)
         startup_comment_scan()
+        try:
+            from post_analytics import ensure_table
+            ensure_table(extensions.db)
+            conn = extensions.db.get_connection()
+            history_empty = conn.execute('SELECT COUNT(*) FROM post_history').fetchone()[0] == 0
+            conn.close()
+        except Exception:
+            log.exception("post history: startup check failed")
+            history_empty = False
+        if history_empty:
+            sync_post_history_job()
 
     threading.Thread(target=delayed_startup, daemon=True).start()
 
@@ -1104,14 +1095,14 @@ def start_scheduler():
 
     threading.Thread(target=_watchdog, daemon=True).start()
 
-    print("=" * 80)
-    print("✅ Background scheduler started:")
-    print(f"   - Midnight sync + nightly comment scan (48h) at {midnight_local:02d}:00 server time (00:00 Israel)")
-    print(f"   - Auto-comment job every 1 minute")
-    print(f"   - Notifications check every 6 hours")
-    print(f"   - Old comments cleanup at {cleanup_local:02d}:00 server time (02:00 Israel)")
-    print(f"   - Reconciler loop running (30s safety net + on-demand wake)")
-    print(f"   - Comment worker loop running (serial FB API calls)")
-    print(f"   - Startup comment scan triggered")
-    print(f"   - Scheduler thread running with watchdog")
-    print("=" * 80)
+    log.debug("=" * 80)
+    log.info("✅ Background scheduler started:")
+    log.info(f"   - Midnight sync + nightly comment scan (48h) at 00:00 Israel time")
+    log.info(f"   - Auto-comment job every 1 minute")
+    log.info(f"   - Notifications check every 6 hours")
+    log.info(f"   - Old comments cleanup at 02:00 Israel time")
+    log.info(f"   - Reconciler loop running (30s safety net + on-demand wake)")
+    log.info(f"   - Comment worker loop running (serial FB API calls)")
+    log.info(f"   - Startup comment scan triggered")
+    log.info(f"   - Scheduler thread running with watchdog")
+    log.debug("=" * 80)

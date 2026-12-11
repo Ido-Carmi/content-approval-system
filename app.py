@@ -1,14 +1,26 @@
+import logging
+import os
+from logging.handlers import RotatingFileHandler
+
+# Configure logging before importing modules that log at import time.
+# journald adds timestamps; set LOG_LEVEL=DEBUG in the unit for step-by-step tracing.
+logging.basicConfig(level=os.environ.get('LOG_LEVEL', 'INFO').upper(),
+                    format='%(levelname)s %(name)s: %(message)s')
+for _noisy in ('urllib3', 'waitress', 'httpx', 'openai', 'httpcore', 'cloudinary'):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+os.makedirs('logs', exist_ok=True)
+_file_handler = RotatingFileHandler('logs/app.log', maxBytes=5 * 1024 * 1024, backupCount=3)
+_file_handler.setLevel(logging.WARNING)
+_file_handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s: %(message)s'))
+logging.getLogger().addHandler(_file_handler)   # warnings/errors from every module → logs/app.log
+
 from flask import Flask, render_template, request, redirect, url_for, jsonify, flash, session, Response
 import threading
-import traceback
-import os
-import logging
-from logging.handlers import RotatingFileHandler
 from datetime import datetime, timedelta, timezone
 import pytz
 from werkzeug.security import generate_password_hash, check_password_hash
 
-from config import load_config, save_config
+from config import load_config, update_config
 from database import Database
 import extensions
 from extensions import init_handlers
@@ -16,34 +28,26 @@ from utils import calculate_textarea_height, get_hebrew_weekday
 import routes_comments
 
 app = Flask(__name__)
+log = logging.getLogger('app')
 
 # ============================================================================
 # APP SETUP
 # ============================================================================
 
-os.makedirs('logs', exist_ok=True)
-_file_handler = RotatingFileHandler('logs/app.log', maxBytes=5 * 1024 * 1024, backupCount=3)
-_file_handler.setLevel(logging.WARNING)
-_file_handler.setFormatter(logging.Formatter(
-    '%(asctime)s %(levelname)s: %(message)s [in %(pathname)s:%(lineno)d]'
-))
-app.logger.addHandler(_file_handler)
-app.logger.setLevel(logging.WARNING)
 
 def _get_or_create_secret_key():
-    config = load_config()
-    key = config.get('flask_secret_key')
+    key = load_config().get('flask_secret_key')
     if not key:
         key = os.urandom(24).hex()
-        config['flask_secret_key'] = key
-        save_config(config)
+        update_config(flask_secret_key=key)
     return key
 
 app.secret_key = _get_or_create_secret_key()
 app.permanent_session_lifetime = timedelta(days=30)
 app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
-
-import time
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['SESSION_COOKIE_SECURE'] = os.environ.get('FLASK_ENV') == 'production'
 
 # Initialise handlers from config
 init_handlers()
@@ -75,8 +79,26 @@ def _get_client_ip():
     """Get real client IP — nginx sets X-Real-IP after Cloudflare processing."""
     return request.headers.get('X-Real-IP') or request.remote_addr
 
+CSRF_EXEMPT = {'webhook_receive'}   # Facebook's server POSTs here; verified by HMAC instead
+
+
+def _same_origin() -> bool:
+    """CSRF defence: a browser always sends Origin (or at least Referer) on a cross-site
+    POST, so reject state-changing requests whose origin isn't this host."""
+    source = request.headers.get('Origin') or request.headers.get('Referer')
+    if not source:
+        return True   # non-browser client — it has no session cookie to abuse
+    from urllib.parse import urlparse
+    return urlparse(source).netloc == request.host
+
+
 @app.before_request
 def require_login():
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and request.endpoint not in CSRF_EXEMPT:
+        if not _same_origin():
+            app.logger.warning("Blocked cross-origin %s %s from %s", request.method, request.path,
+                               request.headers.get('Origin') or request.headers.get('Referer'))
+            return 'Cross-origin request blocked', 403
     if request.endpoint in PUBLIC_ROUTES:
         return
     if not session.get('logged_in'):
@@ -87,54 +109,64 @@ def require_login():
         flash('פג תוקף הסשן (שינוי כתובת IP). אנא התחבר מחדש.', 'error')
         return redirect(url_for('login'))
 
+
+# Per-IP brute-force lockout, in memory: a stranger's bad guesses can no longer lock
+# the admin out, and failed logins don't rewrite config.json.
+LOGIN_MAX_ATTEMPTS = 10
+LOGIN_LOCK_MINUTES = 15
+_login_failures: dict = {}   # ip -> {'count': int, 'locked_until': datetime | None}
+_login_lock = threading.Lock()
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     config = load_config()
     if not config.get('admin_password_hash'):
         return redirect(url_for('setup_password'))
 
-    # Brute-force lockout check
-    locked_until_str = config.get('login_locked_until')
-    if locked_until_str:
-        locked_until = datetime.fromisoformat(locked_until_str)
-        if datetime.now() < locked_until:
-            remaining = int((locked_until - datetime.now()).total_seconds() / 60) + 1
-            flash(f'חשבון נעול עקב ניסיונות כושלים. נסה שוב בעוד {remaining} דקות.', 'error')
-            return render_template('login.html')
-        else:
-            config['login_locked_until'] = None
-            config['login_attempts'] = 0
-            save_config(config)
+    ip = _get_client_ip()
+    now = datetime.now()
+    with _login_lock:
+        rec = _login_failures.get(ip)
+        if rec and rec['locked_until']:
+            if now < rec['locked_until']:
+                remaining = int((rec['locked_until'] - now).total_seconds() / 60) + 1
+                flash(f'יותר מדי ניסיונות כושלים. נסה שוב בעוד {remaining} דקות.', 'error')
+                return render_template('login.html')
+            _login_failures.pop(ip, None)
 
     if request.method == 'POST':
         password = request.form.get('password', '')
         remember = request.form.get('remember') == 'on'
         if check_password_hash(config['admin_password_hash'], password):
-            config['login_attempts'] = 0
-            config['login_locked_until'] = None
-            save_config(config)
+            with _login_lock:
+                _login_failures.pop(ip, None)
+            session.clear()
             session['logged_in'] = True
-            session['login_ip'] = _get_client_ip()
+            session['login_ip'] = ip
             if remember:
                 session.permanent = True
             return redirect(url_for('review_page'))
-        # Failed attempt
-        attempts = config.get('login_attempts', 0) + 1
-        config['login_attempts'] = attempts
-        if attempts >= 10:
-            config['login_locked_until'] = (datetime.now() + timedelta(minutes=15)).isoformat()
-            config['login_attempts'] = 0
-            save_config(config)
-            flash('יותר מדי ניסיונות כושלים. החשבון נעול למשך 15 דקות.', 'error')
+        with _login_lock:
+            rec = _login_failures.setdefault(ip, {'count': 0, 'locked_until': None})
+            rec['count'] += 1
+            attempts = rec['count']
+            if attempts >= LOGIN_MAX_ATTEMPTS:
+                rec['locked_until'] = now + timedelta(minutes=LOGIN_LOCK_MINUTES)
+        app.logger.warning("Failed login %d/%d from %s", attempts, LOGIN_MAX_ATTEMPTS, ip)
+        if attempts >= LOGIN_MAX_ATTEMPTS:
+            flash(f'יותר מדי ניסיונות כושלים. נעול למשך {LOGIN_LOCK_MINUTES} דקות.', 'error')
         else:
-            save_config(config)
-            flash(f'סיסמה שגויה ({attempts}/10)', 'error')
+            flash(f'סיסמה שגויה ({attempts}/{LOGIN_MAX_ATTEMPTS})', 'error')
     return render_template('login.html')
 
 @app.route('/logout')
 def logout():
     session.clear()
     return redirect(url_for('login'))
+
+MIN_PASSWORD_LENGTH = 10
+
 
 @app.route('/setup-password', methods=['GET', 'POST'])
 def setup_password():
@@ -144,13 +176,14 @@ def setup_password():
     if request.method == 'POST':
         password = request.form.get('password', '')
         confirm = request.form.get('confirm', '')
-        if len(password) < 4:
-            flash('סיסמה חייבת להיות לפחות 4 תווים', 'error')
+        if len(password) < MIN_PASSWORD_LENGTH:
+            flash(f'סיסמה חייבת להיות לפחות {MIN_PASSWORD_LENGTH} תווים', 'error')
         elif password != confirm:
             flash('הסיסמאות לא תואמות', 'error')
         else:
-            config['admin_password_hash'] = generate_password_hash(password)
-            save_config(config)
+            update_config(admin_password_hash=generate_password_hash(password),
+                          login_attempts=None, login_locked_until=None)
+            session.clear()
             session['logged_in'] = True
             session['login_ip'] = _get_client_ip()
             session.permanent = True
@@ -165,54 +198,21 @@ def setup_password():
 @app.route('/')
 @app.route('/review')
 def review_page():
-    print("=" * 50)
-    print("REVIEW PAGE - DEBUG START")
-    print("=" * 50)
-
     try:
-        print("Step 1: Cleaning up old denied entries...")
         extensions.db.cleanup_old_denied()
-        print("✓ Cleanup complete")
-    except Exception as e:
-        print(f"✗ Cleanup failed: {e}")
+    except Exception:
+        log.exception("review: cleanup of old denied entries failed")
 
-    try:
-        print("Step 2: Getting pending entries...")
-        entries = extensions.db.get_pending_entries()
-        print(f"✓ Got {len(entries) if entries else 0} entries")
-    except Exception as e:
-        print(f"✗ Getting entries failed: {e}")
-        entries = []
+    entries = extensions.db.get_pending_entries() or []
+    for entry in entries:
+        entry['height'] = calculate_textarea_height(entry['text'])
 
-    try:
-        print("Step 3: Calculating heights...")
-        for entry in entries:
-            entry['height'] = calculate_textarea_height(entry['text'])
-        print(f"✓ Heights calculated for {len(entries)} entries")
-    except Exception as e:
-        print(f"✗ Height calculation failed: {e}")
+    config = load_config()
+    # User is active on review page — reset pending notification cooldown
+    if 'pending_notification_last_sent' in config:
+        update_config(pending_notification_last_sent=None)
 
-    try:
-        print("Step 4: Loading config...")
-        config = load_config()
-        print(f"✓ Config loaded, last sync: {config.get('last_sync', 'Never')}")
-        # User is active on review page — reset pending notification cooldown
-        if config.pop('pending_notification_last_sent', None) is not None:
-            save_config(config)
-    except Exception as e:
-        print(f"✗ Config loading failed: {e}")
-        config = {}
-
-    print("=" * 50)
-    print("REVIEW PAGE - DEBUG END")
-    print("=" * 50)
-
-    try:
-        return render_template('review.html', entries=entries, config=config)
-    except Exception as e:
-        print(f"✗ Template rendering failed: {e}")
-        traceback.print_exc()
-        return f"Error rendering template: {e}", 500
+    return render_template('review.html', entries=entries, config=config)
 
 @app.route('/approve/<int:entry_id>', methods=['POST'])
 def approve_entry(entry_id):
@@ -238,7 +238,7 @@ def approve_entry(entry_id):
         taken     = extensions.db.get_ig_scheduled_slots()
         slot      = extensions.scheduler.get_next_available_ig_slot(taken)
         extensions.db.add_ig_direct_post(edited_text, label, ig_number, slot.isoformat())
-        print(f"[approve] entry {entry_id} → Instagram-direct {label} at {slot.isoformat()}")
+        log.info(f"[approve] entry {entry_id} → Instagram-direct {label} at {slot.isoformat()}")
         if request.headers.get('HX-Request'):
             return '', 200
         return redirect(url_for('review_page'))
@@ -253,16 +253,16 @@ def approve_entry(entry_id):
             desired  = set(extensions.db.get_desired_slots())
             fb_live  = set(extensions.db.get_taken_fb_slots())
             taken    = list(desired | fb_live)
-            print(f"[approve] slot-pick: {len(desired)} desired + {len(fb_live)} fb_live = {len(taken)} taken")
-            print(f"[approve]   desired slots: {sorted(desired)}")
-            print(f"[approve]   fb_live slots: {sorted(fb_live)}")
+            log.info(f"[approve] slot-pick: {len(desired)} desired + {len(fb_live)} fb_live = {len(taken)} taken")
+            log.debug(f"[approve]   desired slots: {sorted(desired)}")
+            log.debug(f"[approve]   fb_live slots: {sorted(fb_live)}")
             # append=True: add new posts to the END of the queue, never back-fill
             # earlier/today's empty slots (which would land them at the front).
             slot_dt  = extensions.scheduler.get_next_available_slot_local(taken, append=True)
             slot_iso = slot_dt.isoformat()
-            print(f"[approve]   → chose {slot_iso}")
+            log.debug(f"[approve]   → chose {slot_iso}")
         except Exception as e:
-            print(f"Slot picking error: {e}")
+            log.error(f"Slot picking error: {e}")
 
     approved = extensions.db.approve_entry(entry_id, edited_text, 'admin', scheduled_time=slot_iso)
     if not approved:
@@ -276,7 +276,7 @@ def approve_entry(entry_id):
     if comment_bitmask & 16 and custom_comment_text:
         extensions.db.set_custom_comment_text(entry_id, custom_comment_text)
 
-    print(f"[approve] entry {entry_id} marked scheduled at {slot_iso} — reconciler will push to FB")
+    log.info(f"[approve] entry {entry_id} marked scheduled at {slot_iso} — reconciler will push to FB")
     signal_reconciler()
 
     if request.headers.get('HX-Request'):
@@ -291,10 +291,10 @@ def deny_entry(entry_id):
     if not denied:
         result = extensions.db.deny_scheduled_entry(entry_id)
         if 'error' not in result:
-            print(f"[deny] scheduled entry {entry_id} denied, freed #{result.get('freed_number')} — reconciler will delete from FB")
+            log.info(f"[deny] scheduled entry {entry_id} denied, freed #{result.get('freed_number')} — reconciler will delete from FB")
             signal_reconciler()
         else:
-            print(f"[deny] entry {entry_id} could not be denied: {result}")
+            log.info(f"[deny] entry {entry_id} could not be denied: {result}")
     if request.headers.get('HX-Request'):
         return '', 200
     return redirect(url_for('review_page'))
@@ -348,16 +348,17 @@ def auto_comment_page():
 
 @app.route('/auto-comment/save', methods=['POST'])
 def auto_comment_save():
-    config = load_config()
-    for i in range(1, 5):
-        raw = request.form.getlist(f'group_{i}[]')
-        texts = [t.strip() for t in raw if t.strip()]
-        config[f'auto_comment_group_{i}'] = texts
-        # Clamp rotation index to new group size
-        old_idx = config.get(f'auto_comment_group_{i}_index', 0)
-        if texts and old_idx >= len(texts):
-            config[f'auto_comment_group_{i}_index'] = 0
-    save_config(config)
+    groups = {i: [t.strip() for t in request.form.getlist(f'group_{i}[]') if t.strip()]
+              for i in range(1, 5)}
+
+    def apply(config):
+        for i, texts in groups.items():
+            config[f'auto_comment_group_{i}'] = texts
+            # Clamp rotation index to new group size
+            if texts and config.get(f'auto_comment_group_{i}_index', 0) >= len(texts):
+                config[f'auto_comment_group_{i}_index'] = 0
+
+    update_config(apply)
     flash('התגובות האוטומטיות נשמרו', 'success')
     return redirect(url_for('auto_comment_page'))
 
@@ -374,12 +375,9 @@ def sync_now():
             try:
                 dt = datetime.strptime(read_from_date, '%Y-%m-%d')
                 last_timestamp = dt.strftime('%d/%m/%Y 00:00:00')
-                print(f"DEBUG: Filtering from date: {last_timestamp}")
-            except Exception as e:
-                print(f"DEBUG: Date parse error: {e}")
+            except ValueError:
+                log.warning("sync: bad read_from_date %r", read_from_date)
                 flash('⚠️ פורמט תאריך שגוי', 'warning')
-        else:
-            print("DEBUG: No date filter - fetching ALL entries")
 
         new_entries = extensions.sheets_handler.fetch_new_entries(last_timestamp or '')
         added_count = 0
@@ -388,13 +386,11 @@ def sync_now():
                 added_count += 1
 
         israel_tz = pytz.timezone('Asia/Jerusalem')
-        config['last_sync'] = datetime.now(israel_tz).strftime("%Y-%m-%d %H:%M:%S")
-        save_config(config)
-
+        update_config(last_sync=datetime.now(israel_tz).strftime("%Y-%m-%d %H:%M:%S"))
+        log.info("manual sync: %d new entries", added_count)
         flash(f'✅ סונכרן! נוספו {added_count} ערכים חדשים', 'success')
     except Exception as e:
-        print(f"DEBUG: Sync error: {e}")
-        traceback.print_exc()
+        log.exception("manual sync failed")
         flash(f'❌ סנכרון נכשל: {str(e)}', 'error')
     return redirect(url_for('review_page'))
 
@@ -431,29 +427,25 @@ def reconciler_status():
 
 @app.route('/scheduled-content')
 def scheduled_content():
-    print("=" * 80)
-    print("SCHEDULED CONTENT - SYNCING WITH FACEBOOK")
-    print("=" * 80)
+    log.debug("=" * 80)
+    log.debug("SCHEDULED CONTENT - SYNCING WITH FACEBOOK")
+    log.debug("=" * 80)
 
     # User is active on scheduled page — reset queue notification cooldown
-    try:
-        _cfg = load_config()
-        if _cfg.pop('queue_notification_last_sent', None) is not None:
-            save_config(_cfg)
-    except Exception:
-        pass
+    if 'queue_notification_last_sent' in load_config():
+        update_config(queue_notification_last_sent=None)
 
     if not extensions.facebook_handler:
         return '<div class="alert alert-danger text-center py-3">❌ Facebook לא מחובר — הגדר בהגדרות</div>'
 
     try:
-        print("\n1. Fetching scheduled posts from Facebook...")
+        log.debug("1. Fetching scheduled posts from Facebook...")
         fb_posts = extensions.facebook_handler.get_scheduled_posts()
-        print(f"   Got {len(fb_posts)} posts from Facebook")
+        log.debug(f"   Got {len(fb_posts)} posts from Facebook")
 
-        print("\n2. Fetching scheduled entries from database...")
+        log.debug("2. Fetching scheduled entries from database...")
         db_entries = extensions.db.get_scheduled_entries()
-        print(f"   Got {len(db_entries)} entries from database")
+        log.debug(f"   Got {len(db_entries)} entries from database")
 
         fb_post_ids = set(p['id'] for p in fb_posts)
 
@@ -470,7 +462,7 @@ def scheduled_content():
             except Exception:
                 return True
 
-        print("\n3. Detecting orphans and published entries...")
+        log.debug("3. Detecting orphans and published entries...")
 
         # Published: fb_id known but not in FB, scheduled time is past → already published
         entries_published = [
@@ -487,7 +479,7 @@ def scheduled_content():
             conn.commit()
             conn.close()
             db_entries = extensions.db.get_scheduled_entries()
-            print(f"   ✓ Marked {len(entries_published)} entries as published")
+            log.debug(f"   ✓ Marked {len(entries_published)} entries as published")
 
         # Orphans: fb_id known, future-scheduled, but no longer on FB.
         # Do NOT cascade here — the reconciler's step3 already handles this via 404 detection.
@@ -500,11 +492,11 @@ def scheduled_content():
         ]
         had_orphans = len(orphans) > 0
         if orphans:
-            print(f"   Found {len(orphans)} orphan(s) — reconciler will handle")
+            log.debug(f"   Found {len(orphans)} orphan(s) — reconciler will handle")
         else:
-            print("   ✓ No orphaned entries found")
+            log.debug("   ✓ No orphaned entries found")
 
-        print("\n4. Building display data...")
+        log.debug("4. Building display data...")
         fb_posts_sorted = sorted(fb_posts, key=lambda p: p['scheduled_time'])
 
         # Index DB entries by facebook_post_id for O(1) lookup.
@@ -591,14 +583,14 @@ def scheduled_content():
             })
 
         posts_data.sort(key=lambda x: x['fb_post']['scheduled_time'])
-        print(f"\n5. Rendering template with {len(posts_data)} posts")
-        print("=" * 80)
+        log.debug(f"5. Rendering template with {len(posts_data)} posts")
+        log.debug("=" * 80)
         return render_template('scheduled_content.html', posts=posts_data, had_orphans=had_orphans)
 
     except Exception as e:
-        print(f"\nERROR in scheduled_content: {e}")
-        traceback.print_exc()
-        print("=" * 80)
+        log.error(f"ERROR in scheduled_content: {e}")
+        log.error("traceback", exc_info=True)
+        log.debug("=" * 80)
         return f'<div class="alert alert-danger text-center py-3">❌ שגיאה: {str(e)}</div>'
 
 
@@ -639,12 +631,12 @@ def unschedule_all():
         finally:
             conn.close()
 
-        print(f"[unschedule_all] {count} posts returned to pending — reconciler will delete from FB")
+        log.info(f"[unschedule_all] {count} posts returned to pending — reconciler will delete from FB")
         signal_reconciler()
         return jsonify({'ok': True, 'count': count})
 
     except Exception as e:
-        traceback.print_exc()
+        log.error("traceback", exc_info=True)
         return jsonify({'error': str(e)}), 500
 
 
@@ -678,7 +670,7 @@ def reschedule_canonical():
         entries = sorted(seen_pn.values(), key=lambda e: (e.get('post_number') or 999999)) + no_number
         dupes = len(raw_entries) - len(entries)
         if dupes:
-            print(f"  ⚠️  Skipped {dupes} duplicate DB entries (same post_number)")
+            log.warning(f"  ⚠️  Skipped {dupes} duplicate DB entries (same post_number)")
 
         n = len(entries)
         windows  = extensions.scheduler.load_posting_windows()
@@ -689,13 +681,12 @@ def reschedule_canonical():
         slots = []
         current_date = now.date()
         while len(slots) < n:
-            if not extensions.scheduler.should_skip_date(current_date):
-                for w in windows:
-                    slot = tz.localize(datetime.combine(current_date, w))
-                    if slot > min_time:
-                        slots.append(slot)
-                        if len(slots) >= n:
-                            break
+            for w in extensions.scheduler.windows_for_date(current_date, windows):
+                slot = tz.localize(datetime.combine(current_date, w))
+                if slot > min_time:
+                    slots.append(slot)
+                    if len(slots) >= n:
+                        break
             current_date += _td(days=1)
             if (current_date - now.date()).days > 365:
                 break
@@ -716,12 +707,12 @@ def reschedule_canonical():
         finally:
             conn.close()
 
-        print(f"[reschedule_canonical] {n} desired slots written — reconciler will push to FB")
+        log.info(f"[reschedule_canonical] {n} desired slots written — reconciler will push to FB")
         signal_reconciler()
         return jsonify({'ok': True, 'updated': n})
 
     except Exception as e:
-        traceback.print_exc()
+        log.error("traceback", exc_info=True)
         return jsonify({'error': str(e)}), 500
 
 
@@ -786,19 +777,19 @@ def reschedule_today():
         finally:
             conn.close()
 
-        print(f"[reschedule_today] {n} desired slots written — reconciler will push to FB")
+        log.info(f"[reschedule_today] {n} desired slots written — reconciler will push to FB")
         signal_reconciler()
         return jsonify({'ok': True, 'updated': n})
 
     except Exception as e:
-        traceback.print_exc()
+        log.error("traceback", exc_info=True)
         return jsonify({'error': str(e)}), 500
 
 
 @app.route('/unschedule/<int:entry_id>', methods=['POST'])
 def unschedule_entry(entry_id):
     from reconciler import signal_reconciler
-    print(f"[unschedule] entry {entry_id}")
+    log.info(f"[unschedule] entry {entry_id}")
     try:
         result = extensions.db.unschedule_entry(entry_id)
         if result.get('error'):
@@ -808,12 +799,12 @@ def unschedule_entry(entry_id):
         else:
             # Desired state written: status=pending, fb_* untouched — reconciler will delete from FB
             # and slide the following posts' fb_* columns as each sync cycle runs
-            print(f"[unschedule] freed #{result.get('freed_number')} — signalling reconciler")
+            log.info(f"[unschedule] freed #{result.get('freed_number')} — signalling reconciler")
             signal_reconciler()
             flash('✅ הוחזר להמתנה', 'success')
     except Exception as e:
-        print(f"[unschedule] error: {e}")
-        traceback.print_exc()
+        log.error(f"[unschedule] error: {e}")
+        log.error("traceback", exc_info=True)
         flash(f'❌ שגיאה: {str(e)}', 'error')
     return redirect(url_for('scheduled_page'))
 
@@ -848,12 +839,12 @@ def edit_scheduled_post(entry_id):
     try:
         cursor.execute('UPDATE entries SET text = ? WHERE id = ?', (clean_text, entry_id))
         conn.commit()
-        print(f"[edit] entry {entry_id} text updated — reconciler will push to FB")
+        log.info(f"[edit] entry {entry_id} text updated — reconciler will push to FB")
         signal_reconciler()
         flash('✅ הפוסט עודכן בהצלחה!', 'success')
     except Exception as e:
         conn.rollback()
-        traceback.print_exc()
+        log.error("traceback", exc_info=True)
         if request.headers.get('HX-Request'):
             return '', 500
         flash(f'❌ שגיאה: {str(e)}', 'error')
@@ -883,7 +874,7 @@ def reorder_posts():
         time_slots   = [e['scheduled_time'] for e in entries]
         post_numbers = sorted(e['post_number'] for e in entries if e['post_number'] is not None)
 
-        print(f"[reorder] {len(new_order_ids)} ids, {len(entries)} DB entries")
+        log.info(f"[reorder] {len(new_order_ids)} ids, {len(entries)} DB entries")
 
         updates = []
         for idx, eid in enumerate(new_order_ids):
@@ -894,17 +885,17 @@ def reorder_posts():
             new_num = post_numbers[idx] if idx < len(post_numbers) else entry['post_number']
             if entry['scheduled_time'] != new_time_str or entry['post_number'] != new_num:
                 updates.append({'id': eid, 'post_number': new_num, 'scheduled_time': new_time_str})
-                print(f"[reorder]  id={eid} #{entry['post_number']}→{new_num} t→{new_time_str}")
+                log.info(f"[reorder]  id={eid} #{entry['post_number']}→{new_num} t→{new_time_str}")
 
         if updates:
             extensions.db.bulk_update_post_orders(updates)
-            print(f"[reorder] {len(updates)} entries updated — signalling reconciler")
+            log.info(f"[reorder] {len(updates)} entries updated — signalling reconciler")
             signal_reconciler()
 
         return jsonify({'ok': True, 'updated': len(updates)})
 
     except Exception as e:
-        traceback.print_exc()
+        log.error("traceback", exc_info=True)
         return jsonify({'error': str(e)}), 500
 
 
@@ -939,12 +930,12 @@ def swap_posts(entry_id, direction):
         conn.commit()
         conn.close()
 
-        print(f"[swap] entries {current_entry['id']} ↔ {target_entry['id']} — signalling reconciler")
+        log.info(f"[swap] entries {current_entry['id']} ↔ {target_entry['id']} — signalling reconciler")
         signal_reconciler()
         flash('✅ הפוסטים הוחלפו בהצלחה!', 'success')
 
     except Exception as e:
-        traceback.print_exc()
+        log.error("traceback", exc_info=True)
         flash(f'❌ שגיאה: {str(e)}', 'error')
 
     return redirect(url_for('scheduled_page'))
@@ -982,10 +973,17 @@ def restore_denied(entry_id):
 
 @app.route('/statistics')
 def statistics_page():
+    from post_analytics import compute_stats
     stats = extensions.db.get_statistics()
     recent = extensions.db.get_recent_activity(20)
     current_number = extensions.db.get_current_post_number()
-    return render_template('statistics.html', stats=stats, recent=recent, current_number=current_number)
+    try:
+        perf = compute_stats(extensions.db)
+    except Exception:
+        log.exception("statistics: post performance failed")
+        perf = {'has_data': False}
+    return render_template('statistics.html', stats=stats, recent=recent,
+                           current_number=current_number, perf=perf)
 
 # ============================================================================
 # ROUTES - Settings
@@ -994,7 +992,8 @@ def statistics_page():
 @app.route('/settings', methods=['GET', 'POST'])
 def settings_page():
     if request.method == 'POST':
-        config = load_config()
+        current = load_config()
+        changes = {}
 
         secret_fields = {
             'facebook_access_token':  request.form.get('facebook_access_token', ''),
@@ -1007,7 +1006,7 @@ def settings_page():
             'cloudflare_api_token':   request.form.get('cloudflare_api_token', ''),
         }
 
-        config.update({
+        changes.update({
             'google_sheet_id':                request.form.get('google_sheet_id', ''),
             'google_credentials_file':        request.form.get('google_credentials_file', 'credentials.json'),
             'read_from_date':                 request.form.get('read_from_date', ''),
@@ -1064,13 +1063,13 @@ def settings_page():
                     continue
             if ig_tiers:
                 ig_tiers.sort(key=lambda t: t['max_posts'])
-                config['instagram_dynamic_tiers'] = ig_tiers
+                changes['instagram_dynamic_tiers'] = ig_tiers
 
         for key, value in secret_fields.items():
             if value.strip():
-                if key == 'facebook_access_token' and value.strip() != config.get('facebook_access_token', ''):
-                    config['facebook_token_saved_at'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
-                config[key] = value.strip()
+                if key == 'facebook_access_token' and value.strip() != current.get('facebook_access_token', ''):
+                    changes['facebook_token_saved_at'] = datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+                changes[key] = value.strip()
 
         tiers_text = request.form.get('dynamic_tiers', '')
         if tiers_text.strip():
@@ -1104,9 +1103,9 @@ def settings_page():
                 return redirect(url_for('settings_page'))
             if dynamic_tiers:
                 dynamic_tiers.sort(key=lambda t: t['max_posts'])
-                config['dynamic_tiers'] = dynamic_tiers
+                changes['dynamic_tiers'] = dynamic_tiers
 
-        save_config(config)
+        update_config(lambda c: c.update(changes))
         init_handlers()
 
         flash('✅ הגדרות נשמרו בהצלחה!', 'success')
@@ -1152,7 +1151,7 @@ def instagram_watch_page():
     try:
         extensions.db.seed_ig_watch(cutoff_iso)
     except Exception as e:
-        print(f"[ig-watch] seed error: {e}")
+        log.error(f"[ig-watch] seed error: {e}")
     rows = extensions.db.get_ig_watch_page(cutoff_iso)
     items = []
     for r in rows:
@@ -1296,13 +1295,12 @@ def instagram_reschedule_canonical():
 
     slots, day = [], now.date()
     while len(slots) < n and (day - now.date()).days <= 365:
-        if not extensions.scheduler.should_skip_date(day):
-            for w in windows:
-                slot = tz.localize(datetime.combine(day, w))
-                if slot > min_time:
-                    slots.append(slot)
-                    if len(slots) >= n:
-                        break
+        for w in extensions.scheduler.windows_for_date(day, windows):
+            slot = tz.localize(datetime.combine(day, w))
+            if slot > min_time:
+                slots.append(slot)
+                if len(slots) >= n:
+                    break
         day += _td(days=1)
 
     for entry, slot in zip(rows, slots):
@@ -1335,17 +1333,8 @@ def instagram_post_now():
     import threading
 
     def _run_forced():
-        from config import load_config, save_config
-        cfg = load_config()
-        was_enabled = cfg.get('instagram_enabled', False)
-        cfg['instagram_enabled'] = True
-        save_config(cfg)
-        try:
-            instagram_publish_job(force_one=True)
-        finally:
-            cfg2 = load_config()
-            cfg2['instagram_enabled'] = was_enabled
-            save_config(cfg2)
+        # force_one=True already bypasses the instagram_enabled check
+        instagram_publish_job(force_one=True)
 
     threading.Thread(target=_run_forced, daemon=True).start()
     flash('Instagram publish started — check logs', 'info')
@@ -1389,8 +1378,17 @@ def set_instagram_number():
     return redirect(url_for('settings_page'))
 
 
+def _destructive_confirmed() -> bool:
+    if request.form.get('confirm_text', '').strip() == 'מחק':
+        return True
+    flash('❌ לא בוצע — נדרש אישור בהקלדת "מחק"', 'error')
+    return False
+
+
 @app.route('/clear_pending', methods=['POST'])
 def clear_pending():
+    if not _destructive_confirmed():
+        return redirect(url_for('settings_page'))
     conn = extensions.db.get_connection()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM entries WHERE status = 'pending'")
@@ -1402,13 +1400,16 @@ def clear_pending():
 
 @app.route('/clear_comments', methods=['POST'])
 def clear_comments():
+    if not _destructive_confirmed():
+        return redirect(url_for('settings_page'))
     count = extensions.db.clear_all_comments()
     flash(f'✅ נמחקו {count} תגובות ממסד הנתונים (דוגמאות AI נשמרו)', 'success')
     return redirect(url_for('settings_page'))
 
 @app.route('/delete_database', methods=['POST'])
 def delete_database():
-    global db
+    if not _destructive_confirmed():
+        return redirect(url_for('settings_page'))
     try:
         extensions.db.get_connection().close()
         if os.path.exists('content_system.db'):
@@ -1455,13 +1456,16 @@ try:
     from background_tasks import start_scheduler
     start_scheduler()
 except Exception as e:
-    print(f"⚠️  Scheduler initialization failed: {e}")
+    log.error(f"⚠️  Scheduler initialization failed: {e}")
 
 if __name__ == '__main__':
     is_production = os.environ.get('FLASK_ENV') == 'production' or not os.isatty(0)
     if is_production:
-        print("🚀 Starting in PRODUCTION mode")
-        app.run(debug=False, host='0.0.0.0', port=5000, threaded=True)
+        # One process only: the scheduler, reconciler and comment worker are threads in
+        # this process, so a multi-worker server would run every job several times.
+        from waitress import serve
+        log.info("🚀 Starting in PRODUCTION mode (waitress, 127.0.0.1:5000 behind nginx)")
+        serve(app, host='127.0.0.1', port=5000, threads=8, ident=None)
     else:
-        print("🔧 Starting in DEVELOPMENT mode")
+        log.info("🔧 Starting in DEVELOPMENT mode")
         app.run(debug=True, host='0.0.0.0', port=5000, use_reloader=False)

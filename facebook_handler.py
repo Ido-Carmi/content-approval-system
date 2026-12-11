@@ -2,6 +2,7 @@ import requests
 from typing import Dict, Optional
 from datetime import datetime
 import pytz
+from config import GRAPH_API_BASE
 
 class FacebookHandler:
     def __init__(self, page_id: str, access_token: str):
@@ -14,7 +15,7 @@ class FacebookHandler:
         """
         self.page_id = page_id
         self.access_token = access_token
-        self.api_base = f"https://graph.facebook.com/v21.0"
+        self.api_base = GRAPH_API_BASE
     
     def publish_post(self, text: str) -> Dict:
         """

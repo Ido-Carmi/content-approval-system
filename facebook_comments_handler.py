@@ -7,13 +7,17 @@ import requests
 from typing import List, Dict
 from datetime import datetime, timedelta
 import time
+from config import GRAPH_API_BASE
+import logging
+
+log = logging.getLogger(__name__)
 
 class FacebookCommentsHandler:
     def __init__(self, access_token: str, page_id: str):
         """Initialize Facebook Comments Handler"""
         self.access_token = access_token
         self.page_id = page_id
-        self.base_url = "https://graph.facebook.com/v21.0"
+        self.base_url = GRAPH_API_BASE
     
     def fetch_post_comments(self, post_id: str, limit: int = 100, max_pages: int = 5) -> List[Dict]:
         """
@@ -56,11 +60,11 @@ class FacebookCommentsHandler:
                 params = {}  # next URL already contains all params
                 page += 1
 
-            print(f"✅ Fetched {len(formatted_comments)} comments from post {post_id} ({page} page(s))")
+            log.info(f"✅ Fetched {len(formatted_comments)} comments from post {post_id} ({page} page(s))")
             return formatted_comments
 
         except requests.exceptions.RequestException as e:
-            print(f"❌ Error fetching comments from post {post_id}: {e}")
+            log.error(f"❌ Error fetching comments from post {post_id}: {e}")
             return []
     
     def fetch_all_recent_comments(self, post_ids: List[str], since_hours: float = 1.0) -> List[Dict]:
@@ -85,7 +89,7 @@ class FacebookCommentsHandler:
             # Rate limiting - don't hammer API
             time.sleep(0.5)
         
-        print(f"📊 Total comments fetched: {len(all_comments)} from {len(post_ids)} posts")
+        log.info(f"📊 Total comments fetched: {len(all_comments)} from {len(post_ids)} posts")
         return all_comments
     
     def hide_comment(self, comment_id: str) -> bool:
@@ -111,21 +115,21 @@ class FacebookCommentsHandler:
             
             result = response.json()
             if result.get('success', False):
-                print(f"✅ Hidden comment: {comment_id}")
+                log.info(f"✅ Hidden comment: {comment_id}")
                 return True
             else:
-                print(f"⚠️  Failed to hide comment: {comment_id}")
+                log.error(f"⚠️  Failed to hide comment: {comment_id}")
                 return False
                 
         except requests.exceptions.HTTPError as e:
             if e.response.status_code == 400:
-                print(f"⚠️  Cannot hide comment {comment_id} - may be deleted, a reply, or invalid ID (400)")
+                log.warning(f"⚠️  Cannot hide comment {comment_id} - may be deleted, a reply, or invalid ID (400)")
                 return False  # Treat as non-fatal - comment might already be gone
             else:
-                print(f"❌ HTTP Error hiding comment {comment_id}: {e}")
+                log.error(f"❌ HTTP Error hiding comment {comment_id}: {e}")
                 return False
         except requests.exceptions.RequestException as e:
-            print(f"❌ Error hiding comment {comment_id}: {e}")
+            log.error(f"❌ Error hiding comment {comment_id}: {e}")
             return False
     
     def unhide_comment(self, comment_id: str) -> bool:
@@ -151,14 +155,14 @@ class FacebookCommentsHandler:
             
             result = response.json()
             if result.get('success', False):
-                print(f"✅ Unhidden comment: {comment_id}")
+                log.info(f"✅ Unhidden comment: {comment_id}")
                 return True
             else:
-                print(f"⚠️  Failed to unhide comment: {comment_id}")
+                log.error(f"⚠️  Failed to unhide comment: {comment_id}")
                 return False
                 
         except requests.exceptions.RequestException as e:
-            print(f"❌ Error unhiding comment {comment_id}: {e}")
+            log.error(f"❌ Error unhiding comment {comment_id}: {e}")
             return False
     
     def delete_comment(self, comment_id: str) -> bool:
@@ -183,21 +187,21 @@ class FacebookCommentsHandler:
             
             result = response.json()
             if result.get('success', False):
-                print(f"✅ Deleted comment: {comment_id}")
+                log.info(f"✅ Deleted comment: {comment_id}")
                 return True
             else:
-                print(f"⚠️  Failed to delete comment: {comment_id}")
+                log.error(f"⚠️  Failed to delete comment: {comment_id}")
                 return False
                 
         except requests.exceptions.HTTPError as e:
             if e.response.status_code == 400:
-                print(f"⚠️  Cannot delete comment {comment_id} - may be already deleted, a reply, or invalid (400)")
+                log.warning(f"⚠️  Cannot delete comment {comment_id} - may be already deleted, a reply, or invalid (400)")
                 return False
             else:
-                print(f"❌ HTTP Error deleting comment {comment_id}: {e}")
+                log.error(f"❌ HTTP Error deleting comment {comment_id}: {e}")
                 return False
         except requests.exceptions.RequestException as e:
-            print(f"❌ Error deleting comment {comment_id}: {e}")
+            log.error(f"❌ Error deleting comment {comment_id}: {e}")
             return False
     
     def get_page_posts(self, limit: int = 100, since_days: int = 2) -> List[Dict]:
@@ -237,11 +241,11 @@ class FacebookCommentsHandler:
                     'created_time': post.get('created_time', '')
                 })
             
-            print(f"✅ Fetched {len(formatted_posts)} posts from page")
+            log.info(f"✅ Fetched {len(formatted_posts)} posts from page")
             return formatted_posts
             
         except requests.exceptions.RequestException as e:
-            print(f"❌ Error fetching page posts: {e}")
+            log.error(f"❌ Error fetching page posts: {e}")
             return []
     
     def batch_hide_comments(self, comment_ids: List[str]) -> Dict[str, bool]:
@@ -264,6 +268,6 @@ class FacebookCommentsHandler:
             time.sleep(0.3)
         
         successful = sum(1 for v in results.values() if v)
-        print(f"📊 Hid {successful}/{len(comment_ids)} comments")
+        log.info(f"📊 Hid {successful}/{len(comment_ids)} comments")
         
         return results
