@@ -52,9 +52,9 @@
                              style="width: 72px; aspect-ratio: 4/5; object-fit: cover; border-radius: 6px; border: 1px solid #dee2e6;" loading="lazy">
                     </a>
                     <div class="flex-grow-1">
-                        <small class="text-muted"><i class="bi bi-image"></i> פוסט תמונה ({{ item.entry.post_format|upper }}) — תקציר:</small>
+                        <small class="text-muted"><i class="bi bi-image"></i> פוסט תמונה ({{ item.entry.post_format|upper }}) — כותרת:</small>
                         <input type="text" class="form-control form-control-sm sched-summary-input" dir="rtl" maxlength="60"
-                               data-entry-id="{{ item.entry.id }}" value="{{ item.entry.summary or '' }}" placeholder="בלי תקציר">
+                               data-entry-id="{{ item.entry.id }}" value="{{ item.entry.summary or '' }}" placeholder="בלי כותרת">
                     </div>
                 </div>
                 {% endif %}

@@ -89,13 +89,13 @@
                           style="overflow-y: hidden; resize: none;">{{ entry.text }}</textarea>
                 
                 <label class="form-label small text-muted mb-1" for="summary-{{ entry.id }}">
-                    <i class="bi bi-image"></i> תקציר לתמונה (2-4 מילים)
+                    <i class="bi bi-image"></i> כותרת לתמונה
                 </label>
                 <input type="text" id="summary-{{ entry.id }}"
                        class="form-control form-control-sm mb-2 summary-input"
                        data-entry-id="{{ entry.id }}" maxlength="60" dir="rtl"
                        value="{{ entry.summary or '' }}"
-                       placeholder="{{ 'ה-AI כותב תקציר…' if entry.summary is none else 'בלי תקציר' }}">
+                       placeholder="{{ 'ה-AI כותב כותרת…' if entry.summary is none else 'בלי כותרת' }}">
 
                 <!-- Hidden inputs: comment bitmask (slot1=1,2,4) + instagram-direct flag -->
                 <input type="hidden" id="slot-{{ entry.id }}" value="0">
@@ -231,7 +231,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     var v = map[el.dataset.entryId];
                     if (v !== null && v !== undefined && !el.dataset.dirty && !el.value) {
                         el.value = v;
-                        if (!v) el.placeholder = 'בלי תקציר';
+                        if (!v) el.placeholder = 'בלי כותרת';
                     }
                 });
                 pollSummaries(tries + 1);

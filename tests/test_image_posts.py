@@ -195,7 +195,7 @@ def test_generate_missing_writes_only_returned_ids(workdir, monkeypatch):
     db = Database(str(workdir / 't.db'))
     a = _pending(db, '01/01/2026 10:00:00', 'one')
     b = _pending(db, '01/01/2026 10:01:00', 'two')
-    monkeypatch.setattr(post_summary, '_ask', lambda client, batch: {a: 'תקציר א'})
+    monkeypatch.setattr(post_summary, '_ask', lambda client, batch, model=None: {a: 'תקציר א'})
     assert post_summary.generate_missing(db, {'openai_api_key': 'sk-test'}) == 1
     assert _row(db, a)['summary'] == 'תקציר א'
     assert _row(db, b)['summary'] is None          # retried next time
