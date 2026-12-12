@@ -1,0 +1,6 @@
+{% macro reply_refs(refs) %}{% for r in refs %}
+<div class="small mb-2 px-2 py-1 rounded" style="background: rgba(13,110,253,.08); border-inline-start: 3px solid #0d6efd;">
+    ↩️ תגובה לוידוי
+    {% if r.url %}<a href="{{ r.url }}" target="_blank" rel="noopener" class="fw-semibold">#{{ r.num }}</a>{% if r.snippet %} <span class="text-muted">— {{ r.snippet[:70] }}…</span>{% endif %}
+    {% else %}<span class="fw-semibold">#{{ r.num }}</span> <span class="text-muted">(לא נמצא בפייסבוק — לא יתווסף קישור)</span>{% endif %}
+</div>{% endfor %}{% endmacro %}

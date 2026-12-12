@@ -204,8 +204,14 @@ def review_page():
         log.exception("review: cleanup of old denied entries failed")
 
     entries = extensions.db.get_pending_entries() or []
+    next_number = extensions.db.get_current_post_number()
     for entry in entries:
         entry['height'] = calculate_textarea_height(entry['text'])
+        try:
+            entry['refs'] = _reply_refs(entry['text'], next_number)
+        except Exception:
+            log.exception("review: reply detection failed for entry %s", entry.get('id'))
+            entry['refs'] = []
 
     config = load_config()
     # User is active on review page — reset pending notification cooldown
@@ -217,6 +223,21 @@ def review_page():
         trigger_async(extensions.db, config)
 
     return render_template('review.html', entries=entries, config=config)
+
+
+def _reply_refs(text, number):
+    """Older confessions this one replies to (same detection as the link comment the
+    auto-comment job posts once it's live): [{num, url, snippet}], url None if not found."""
+    from utils import extract_referenced_numbers
+    from background_tasks import _fb_post_url
+    page_id = load_config().get('facebook_page_id', '')
+    refs = []
+    for num in extract_referenced_numbers(text or '', exclude_number=number,
+                                          current_number=number, window=100):
+        fb_id = extensions.db.get_fb_post_id_by_number(num)
+        refs.append({'num': num, 'url': _fb_post_url(page_id, fb_id) if fb_id else None,
+                     'snippet': extensions.db.get_post_snippet(num) if fb_id else None})
+    return refs
 
 
 @app.route('/summary/<int:entry_id>', methods=['POST'])
@@ -622,9 +643,16 @@ def scheduled_content():
             else:
                 display_time = scheduled_time_str
 
+            try:
+                refs = _reply_refs(entry['text'], entry.get('post_number')) if entry else []
+            except Exception:
+                log.exception("scheduled: reply detection failed")
+                refs = []
+
             posts_data.append({
                 'fb_post': fb_post,
                 'entry': entry,
+                'refs': refs,
                 'weekday': weekday,
                 'display_time': display_time,
                 'height': calculate_textarea_height(fb_post['message']) if fb_post.get('message') else 80

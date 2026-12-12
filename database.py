@@ -559,8 +559,28 @@ class Database:
             "ORDER BY id DESC LIMIT 1",
             (post_number,))
         row = cursor.fetchone()
+        if not row:
+            # Older originals: published entries are cleaned up nightly and post_tracking keeps
+            # ~30 days, but post_history (post_analytics) has every post since mid-2024.
+            try:
+                row = cursor.execute(
+                    'SELECT fb_post_id AS facebook_post_id FROM post_history WHERE post_number = ? '
+                    'ORDER BY published_at DESC LIMIT 1', (post_number,)).fetchone()
+            except sqlite3.OperationalError:
+                row = None
         conn.close()
         return row['facebook_post_id'] if row else None
+
+    def get_post_snippet(self, post_number: int) -> Optional[str]:
+        """Opening words of a published confession (for the 'reply to #N' marker)."""
+        conn = self.get_connection()
+        try:
+            row = conn.execute('SELECT snippet FROM post_history WHERE post_number = ? '
+                               'ORDER BY published_at DESC LIMIT 1', (post_number,)).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+        conn.close()
+        return row['snippet'] if row else None
 
     def remove_auto_comment(self, entry_id: int):
         """Clear comment slot selection for a post."""

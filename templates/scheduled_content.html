@@ -1,3 +1,4 @@
+{% from '_reply_refs.html' import reply_refs %}
 <!-- Header with post count -->
 <div class="d-flex justify-content-center">
     <div class="alert alert-primary mb-3 py-2 px-3 d-flex align-items-center justify-content-between gap-3" style="width: 100%; max-width: 900px; min-width: 700px; font-size: 1.1rem;">
@@ -44,6 +45,7 @@
                           class="form-control mb-2"
                           readonly
                           style="height: {{ item.height }}px; overflow-y: hidden; resize: none;">{{ item.fb_post.message }}</textarea>
+                {{ reply_refs(item.refs or []) }}
 
                 {% if item.entry and item.entry.post_format in ('b', 'c', 'd') %}
                 <div class="d-flex gap-2 align-items-center mb-2 card-preview-row">

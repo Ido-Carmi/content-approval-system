@@ -4,6 +4,7 @@
 {% block page_title %}<div class="text-center">📥 סינון וידויים</div>{% endblock %}
 
 {% block content %}
+{% from '_reply_refs.html' import reply_refs %}
 <style>
 /* Masonry layout - cards stack naturally */
 #entries-grid {
@@ -87,6 +88,7 @@
                           rows="1"
                           oninput="autoResize(this)"
                           style="overflow-y: hidden; resize: none;">{{ entry.text }}</textarea>
+                {{ reply_refs(entry.refs) }}
                 
                 <label class="form-label small text-muted mb-1" for="summary-{{ entry.id }}">
                     <i class="bi bi-image"></i> כותרת לתמונה
